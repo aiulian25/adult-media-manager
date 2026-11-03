@@ -78,6 +78,39 @@ Clean, flat interface with a live naming-template preview and three built-in the
 
 ---
 
+## What's New in v1.13.0
+
+**Before you upgrade (Docker):**
+- **The port is now this machine only.** The bundled `docker-compose.yml` publishes on `127.0.0.1`, because the API can move files in your media folders. If you open AMM from another device, set `AMM_BIND=0.0.0.0` and an `AMM_API_TOKEN` (for example `openssl rand -hex 32`) in `.env`. The browser asks for the token once.
+- **`PUID`/`PGID` now really apply.** The container runs as the user you set. It no longer changes the owner of your mounted media folders at every start; set `AMM_FIX_MEDIA_OWNERSHIP=1` if you relied on that (it changes only the folders themselves, never the files inside). If a media folder isn't writable by that user, the startup log says so.
+
+**New:**
+- **Saved reviews.** A scan's files, matches, edits and selection are saved as you work, so a refresh or a restart loses nothing. **Continue review** opens one again, and two tabs editing the same review are told so instead of overwriting each other.
+- **Watched folders.** Settings → Watched folders checks chosen folders for new videos. They wait in an **Inbox** beside Scan, and nothing is organized until you review them.
+- **Per-field sources and locks.** In the manual editor, take the title from one database and the date from the other, or lock a field. Later matches keep those choices.
+- **Update metadata without renaming.** **Update metadata…** changes only the fields you tick, previews each file's value now and after, and never moves a file. The rest of the NFO stays as it is.
+- **Backup and restore.** Settings → Backup and restore saves the app's own records, never your videos. API keys are included only if you tick them. A restore is checked and reviewed first, and saves the current state so it can be undone.
+- **Keyboard review.** **Commands** (or `?`) opens a palette. `j`/`k` move between cards, `a` accepts, `x` leaves a file out and `p` marks it for later. Keys can be changed, and they never fire while you type.
+- **Retry failed lookups.** A lookup that failed (key rejected, rate limited, request refused, network) says so on its row, and **Retry** asks again for just those files. Providers share one request budget, set per provider in Settings, and a "slow down" answer is waited out instead of failing the batch.
+
+**Safer with your files:**
+- Duplicate cleanup checks the whole file, not a sample, before anything is deleted or linked.
+- A failed rename or remux never overwrites the original, and a successful remux keeps the file's permissions. A remux now keeps every stream.
+- Undo acts only on the file the operation produced, and NFO and image rewrites are part of what it can undo.
+- An interrupted operation is recorded and reported on the next start, file by file. Startup cleanup only removes the app's own work files.
+- Smart tagging no longer changes hardlinked originals or other tags in an MKV.
+- A container that cannot be tagged says so, instead of reporting success.
+- A file replaced on disk loses its old match and trust, and a re-match no longer carries an approval to a different scene.
+
+**Also:**
+- Match results appear in their cards as they arrive. Running work no longer looks finished when polling hiccups, and duplicate analysis no longer blocks the app on large libraries.
+- Fingerprint badges say whether a hit was exact, perceptual or ambiguous.
+- Poster downloads refuse local-network addresses. The desktop updater installs only an update whose SHA-256 matches the release.
+- Dialogs and the folder picker work fully from the keyboard, and the editor and error messages follow your language.
+- Each build records the exact tool versions it ships (`/api/tools`). The documented Docker, backup and restore examples are now tested.
+
+---
+
 ## What's New in v1.12.16
 
 - **The progress bar stopped lying about being finished.** Embedding a file is five separate steps, but only the first one — the FFmpeg remux — reports a number. The bar was left at whatever that step last said, so for the whole rest of the file it sat at a full 100% next to a spinning spinner, which reads as "stuck". The three steps it was covering are not quick: the fingerprint re-hash re-reads the entire file, the poster fetch waits up to ten seconds on a CDN, and the NFO write follows. The bar now disappears when the measurement does.
@@ -89,17 +122,6 @@ Clean, flat interface with a live naming-template preview and three built-in the
 - **New:** `GET /api/jobs/active` lists running and just-finished jobs, so the app can find work it has no local record of.
 
 ---
-
-## What's New in v1.12.15
-
-- **The desktop app opens straight away.** Two slow things used to run *before* any window existed: starting the backend, and — on a first AppImage launch — registering the app in your desktop menu, which copies the whole ~242 MB AppImage with a blocking file copy. From your side the app simply did nothing for several seconds after you clicked it. The window and a splash now paint first and everything slow happens behind them, so a cold start gives immediate feedback instead of silence.
-- **Scanning is around 4× faster.** File headers are now read in parallel instead of one at a time — 200 files went from 8.1 s to 1.9 s in testing. Rescans are faster still (~0.5 s for the same 200), because durations already in the catalog are reused and unchanged files cost no probe at all. Tune with `AMM_SCAN_WORKERS` (default 8, range 1–16); lower it to 2–4 on an HDD-backed SMB share that slows under parallel access. This is a *different* knob from embed concurrency: scanning reads headers, it does not move gigabytes, so it parallelises much further.
-- **You can now set how many files embed at once, in the app.** ⚙ Settings → "Files embedded at the same time" (1–8, default 3). Previously this was an environment variable only, which meant the deb, rpm and AppImage builds were stuck at 3 — on a low-powered machine or a slow CIFS share, three large remuxes at once can make the whole machine unusable. If `AMM_EMBED_CONCURRENCY` is set in the environment it still wins and the control shows as read-only, so an operator-managed container stays the source of truth.
-- **Fonts now ship inside the app.** The interface previously pulled Inter and JetBrains Mono from Google's CDN on every page load, which meant a third party saw a request each time you opened the app and the UI rendered in fallback fonts with no internet. Both faces are now bundled, so the app looks identical offline and requests nothing from anyone.
-- **Docker runs the same ffmpeg as the native packages.** The image used Debian's `ffmpeg` package, which drags in 205 packages and ~445 MB of desktop graphics stack that a stream-copy remux never touches. It now builds from the same pinned static binary the deb/rpm/AppImage already bundled, verified by checksum — so all four ways of running this app now use a byte-identical ffmpeg instead of two different builds behaving two different ways.
-- **Docker starts faster after the first run.** The entrypoint reset ownership of everything under `/data` on every single boot, including the thumbnail cache, which grows with use. It now checks first and only recurses when ownership is actually wrong — still repairing a fresh volume, a restored backup, or a changed `PUID`/`PGID`, but no longer spending seconds re-doing correct work each time you restart the container.
-- **Drag performers to reorder them.** On match cards and in the manual editor, drag a performer chip to move it; the ◀ ▶ arrows still work and do exactly the same thing. Only performers are draggable — tags are a set, so their order carries no meaning.
-- **The interface loads faster in general** — text responses are compressed while already-compressed media is left alone, and versioned assets are cached permanently so a repeat visit re-downloads nothing. Thumbnail generation extracts its six frames in parallel rather than one after another.
 
 See the [releases page](https://github.com/aiulian25/adult-media-manager/releases) for full notes on every version.
 
@@ -185,10 +207,10 @@ No Docker required. Ships a self-contained Python 3.12 runtime — no system Pyt
 
 ### AppImage (recommended — no root required)
 
-1. Download `Adult.Media.Manager-1.12.16.AppImage`
+1. Download `Adult.Media.Manager-1.13.0.AppImage`
 2. Make it executable:
    ```bash
-   chmod +x Adult.Media.Manager-1.12.16.AppImage
+   chmod +x Adult.Media.Manager-1.13.0.AppImage
    ```
 3. Double-click it (or run it from the terminal)
 
@@ -204,7 +226,7 @@ From that point, launch it from your application menu. The original downloaded f
 ### .deb Package (Debian / Ubuntu / Mint)
 
 ```bash
-sudo apt install ./adult-media-manager_1.12.16_amd64.deb
+sudo apt install ./adult-media-manager_1.13.0_amd64.deb
 ```
 
 Launch **Adult Media Manager** from your application menu, or:
@@ -218,7 +240,7 @@ Launch **Adult Media Manager** from your application menu, or:
 Requires [RPM Fusion](https://rpmfusion.org/) enabled for the `ffmpeg` / `mkvtoolnix` media tools (used as fallback — the package also ships its own bundled copies):
 
 ```bash
-sudo dnf install ./adult-media-manager-1.12.16.x86_64.rpm
+sudo dnf install ./adult-media-manager-1.13.0.x86_64.rpm
 ```
 
 Remove with `sudo dnf remove adult-media-manager`.
