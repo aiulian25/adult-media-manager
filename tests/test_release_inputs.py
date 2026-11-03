@@ -28,8 +28,19 @@ import app.main as main
 from app.core.api_guard import PUBLIC_API_PATHS
 
 REPOSITORY = Path(__file__).resolve().parent.parent
-FFMPEG_CACHE = Path("/tmp/amm-ffmpeg-7.0.2-amd64-static.tar.xz")
-FFMPEG_AMD64_SHA256 = "abda8d77ce8309141f83ab8edf0596834087c52467f6badf376a6a2a4c87cf67"
+
+
+def _ffmpeg_pin(name: str) -> str:
+    prepare = (REPOSITORY / "prepare-build.sh").read_text(encoding="utf-8")
+    return re.search(rf'^FFSTATIC_{name}="([^"]+)"$', prepare, re.M).group(1)
+
+
+# prepare-build.sh's own pins and cache path, so this test never carries a third copy.
+FFMPEG_BUILD = _ffmpeg_pin("BUILD")
+FFMPEG_ASSET = f"{FFMPEG_BUILD}-linux64-gpl-{_ffmpeg_pin('BRANCH')}"
+FFMPEG_CACHE = Path("/tmp") / f"amm-{FFMPEG_ASSET}.tar.xz"
+FFMPEG_AMD64_SHA256 = re.search(r'\*\)\s*FFSTATIC_ARCHNAME="linux64"\s*\n\s*FFSTATIC_SHA256="([0-9a-f]{64})"',
+                                (REPOSITORY / "prepare-build.sh").read_text(encoding="utf-8")).group(1)
 COPIED_FILES = ("prepare-build.sh", "package.json", "package-lock.json", "Dockerfile",
                 "requirements.lock", "requirements.txt", "tools/build-manifest.py",
                 "tools/verify-release.py", "app/__init__.py", "app/core/__init__.py", "app/core/tools.py")
@@ -201,7 +212,7 @@ class PrepareBuildTest(unittest.TestCase):
         manifest = json.loads((self.root / "bundled-tools" / "build-manifest.json").read_text())
         for tool in ("ffmpeg", "ffprobe"):
             self.assertEqual(manifest["tools"][tool]["source"], "pinned-static")
-            self.assertIn("7.0.2", manifest["tools"][tool]["version"])
+            self.assertIn(FFMPEG_BUILD.removeprefix("ffmpeg-"), manifest["tools"][tool]["version"])
         self.assertEqual(manifest["python"]["sha256"],
                          "191b5188b42886fb8a14968d714571e8f3d1cef92ac7ad4c7e24cc4d0929b194")
 

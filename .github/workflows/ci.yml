@@ -35,15 +35,18 @@ jobs:
         run: python -m pip install --require-hashes -r requirements.lock
       - name: Install the browser test library
         run: npm ci --ignore-scripts
-      # The packaging test reads the pinned static ffmpeg from where
-      # prepare-build.sh caches it; without it the test skips and --strict fails.
+      # The packaging test reads the pinned ffmpeg from where prepare-build.sh
+      # caches it; without it the test skips and --strict fails. The pins are
+      # read from prepare-build.sh, so they are written in one place here too.
       - name: Fetch the pinned ffmpeg (x64)
         if: runner.arch == 'X64'
         run: |
-          tarball=/tmp/amm-ffmpeg-7.0.2-amd64-static.tar.xz
-          curl -fL --retry 3 -o "$tarball" https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz \
-            || curl -fL --retry 3 -o "$tarball" https://johnvansickle.com/ffmpeg/old-releases/ffmpeg-7.0.2-amd64-static.tar.xz
-          echo "abda8d77ce8309141f83ab8edf0596834087c52467f6badf376a6a2a4c87cf67  $tarball" | sha256sum -c -
+          pin() { sed -n "s/^FFSTATIC_$1=\"\(.*\)\"$/\1/p" prepare-build.sh; }
+          asset="$(pin BUILD)-linux64-gpl-$(pin BRANCH)"
+          sha=$(sed -n '/FFSTATIC_ARCHNAME="linux64"/{n;s/.*FFSTATIC_SHA256="\([0-9a-f]*\)".*/\1/p}' prepare-build.sh)
+          curl -fL --retry 3 -o "/tmp/amm-$asset.tar.xz" \
+            "https://github.com/BtbN/FFmpeg-Builds/releases/download/$(pin RELEASE)/$asset.tar.xz"
+          echo "$sha  /tmp/amm-$asset.tar.xz" | sha256sum -c -
       # The documented Docker examples run against the image the test names.
       - name: Pull the image the Docker examples test uses (x64)
         if: runner.arch == 'X64'

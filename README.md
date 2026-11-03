@@ -203,7 +203,7 @@ Click **Settings** in the top-right of the UI. Enter your keys and click **Save*
 
 ## Native Linux Packages
 
-No Docker required. Ships a self-contained Python 3.12 runtime — no system Python dependency.
+No Docker required. Ships a self-contained Python 3.12 runtime — no system Python dependency — and its own ffmpeg and ffprobe. They need glibc 2.28 or newer: Debian 10, Ubuntu 18.10, Fedora 29, RHEL 8 or later.
 
 ### AppImage (recommended — no root required)
 

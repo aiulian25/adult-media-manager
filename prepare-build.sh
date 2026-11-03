@@ -268,50 +268,54 @@ fi
 # target: Docker apt-installs it, deb/rpm declare it as a dependency, and the
 # AppImage — "any distro, no root" — gets it bundled here (F2).
 #
-# PREFERRED: the johnvansickle STATIC build — two self-contained binaries, no
-# shared libs, no launcher, no host-lib drift, ~160 MB unpacked vs ~200 MB of
-# ldd-copied system libs. Pinned by sha256; the tarball is cached in $TMPDIR (/tmp) so
-# re-runs don't re-download. FALLBACK (download/verify failure), only when
-# AMM_ALLOW_HOST_FFMPEG=1: ldd-copy the host ffmpeg with the same launcher
-# mechanism as mkvpropedit above; the build manifest records it as host-copy.
-FFSTATIC_VERSION="7.0.2"
-# Per-arch static builds from the same source (F18): both sha256-pinned.
+# PREFERRED: BtbN's pinned GPL build — two binaries with every codec linked in
+# (they need only glibc 2.28+ and libgcc_s from the host), no launcher, no
+# host-lib drift. It replaced johnvansickle's 7.0.2, whose ffprobe crashed reading
+# MPEG-TS. Pinned by release, build and sha256 per arch — the SAME pins as the
+# Dockerfile (tools/ffmpeg-pin-check.py). BtbN keeps each month's last build for
+# about two years, and the pin is always one, so it stays downloadable. The tarball
+# is cached in $TMPDIR (/tmp) so re-runs don't re-download. FALLBACK (download/verify
+# failure), only when AMM_ALLOW_HOST_FFMPEG=1: ldd-copy the host ffmpeg with the same
+# launcher mechanism as mkvpropedit above; the build manifest records it as host-copy.
+FFSTATIC_RELEASE="autobuild-2026-10-31-12-59"
+FFSTATIC_BUILD="ffmpeg-n8.1.3-27-g8dca1586f4"
+FFSTATIC_BRANCH="8.1"
+# Per-arch builds from the same release (F18): both sha256-pinned.
 case "$ARCH" in
-    aarch64) FFSTATIC_ARCHNAME="arm64"
-             FFSTATIC_SHA256="f4149bb2b0784e30e99bdda85471c9b5930d3402014e934a5098b41d0f7201b1" ;;
-    *)       FFSTATIC_ARCHNAME="amd64"
-             FFSTATIC_SHA256="abda8d77ce8309141f83ab8edf0596834087c52467f6badf376a6a2a4c87cf67" ;;
+    aarch64) FFSTATIC_ARCHNAME="linuxarm64"
+             FFSTATIC_SHA256="a08c0ee6e1c4e02139344b303002dcc7c37cf125d639f1fbd15dabee40fcb525" ;;
+    *)       FFSTATIC_ARCHNAME="linux64"
+             FFSTATIC_SHA256="41e9c565594c390622cf968d82fa4135d9e9a11d06c1515644288cbc844e3380" ;;
 esac
-FFSTATIC_URLS="https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-${FFSTATIC_ARCHNAME}-static.tar.xz
-https://johnvansickle.com/ffmpeg/old-releases/ffmpeg-${FFSTATIC_VERSION}-${FFSTATIC_ARCHNAME}-static.tar.xz"
-FFSTATIC_TAR="${TMPDIR:-/tmp}/amm-ffmpeg-${FFSTATIC_VERSION}-${FFSTATIC_ARCHNAME}-static.tar.xz"
+FFSTATIC_ASSET="${FFSTATIC_BUILD}-${FFSTATIC_ARCHNAME}-gpl-${FFSTATIC_BRANCH}"
+FFSTATIC_URLS="https://github.com/BtbN/FFmpeg-Builds/releases/download/${FFSTATIC_RELEASE}/${FFSTATIC_ASSET}.tar.xz"
+FFSTATIC_TAR="${TMPDIR:-/tmp}/amm-${FFSTATIC_ASSET}.tar.xz"
 FF_MARKER="$TOOLS_DIR/.amm-ffmpeg"
-WANT_FF="${FFSTATIC_VERSION}-${FFSTATIC_ARCHNAME}"
+WANT_FF="${FFSTATIC_ASSET}"
 
 ffmpeg_static_ok=""
 FFPROBE_SOURCE="absent"
 if [ -x "$TOOLS_DIR/bin/ffmpeg" ] && [ "$(cat "$FF_MARKER" 2>/dev/null)" = "$WANT_FF" ]; then
-    echo "✓ Static ffmpeg ${WANT_FF} already bundled"
+    echo "✓ Pinned ffmpeg ${WANT_FF} already bundled"
     ffmpeg_static_ok=1
     FF_SOURCE="pinned-static"
     FFPROBE_SOURCE="pinned-static"
 else
     for url in $FFSTATIC_URLS; do
         if [ ! -f "$FFSTATIC_TAR" ] || ! echo "${FFSTATIC_SHA256}  ${FFSTATIC_TAR}" | sha256sum -c --quiet - 2>/dev/null; then
-            echo "→ Downloading static ffmpeg ${FFSTATIC_VERSION} (~40 MB) from ${url%%/releases*}… "
+            echo "→ Downloading ffmpeg ${FFSTATIC_BUILD} (~150 MB) from ${url%%/releases*}… "
             curl -fL --progress-bar -o "$FFSTATIC_TAR" "$url" || { rm -f "$FFSTATIC_TAR"; continue; }
         fi
         if echo "${FFSTATIC_SHA256}  ${FFSTATIC_TAR}" | sha256sum -c --quiet - 2>/dev/null; then
-            echo "→ Extracting static ffmpeg + ffprobe (sha256 verified) ..."
+            echo "→ Extracting ffmpeg + ffprobe (sha256 verified) ..."
             TMP_FF="$(mktemp -d)"
-            tar -xJf "$FFSTATIC_TAR" -C "$TMP_FF" --strip-components=1 \
-                "ffmpeg-${FFSTATIC_VERSION}-${FFSTATIC_ARCHNAME}-static/ffmpeg" \
-                "ffmpeg-${FFSTATIC_VERSION}-${FFSTATIC_ARCHNAME}-static/ffprobe"
+            tar -xJf "$FFSTATIC_TAR" -C "$TMP_FF" --strip-components=2 \
+                "${FFSTATIC_ASSET}/bin/ffmpeg" "${FFSTATIC_ASSET}/bin/ffprobe"
             install -m 755 "$TMP_FF/ffmpeg" "$TOOLS_DIR/bin/ffmpeg"
             install -m 755 "$TMP_FF/ffprobe" "$TOOLS_DIR/bin/ffprobe"
             rm -rf "$TMP_FF"
             echo "$WANT_FF" > "$FF_MARKER"
-            echo "✓ Static ffmpeg + ffprobe ${WANT_FF} bundled"
+            echo "✓ ffmpeg + ffprobe ${WANT_FF} bundled"
             ffmpeg_static_ok=1
             FF_SOURCE="pinned-static"
             FFPROBE_SOURCE="pinned-static"
@@ -324,17 +328,17 @@ else
 fi
 
 if [ -z "$ffmpeg_static_ok" ] && [ -n "$CROSS" ]; then
-    echo "✗ Cross-staging ${ARCH}: static ffmpeg is REQUIRED (no ldd fallback cross-arch)."
+    echo "✗ Cross-staging ${ARCH}: the pinned ffmpeg is REQUIRED (no ldd fallback cross-arch)."
     exit 1
 fi
 if [ -z "$ffmpeg_static_ok" ] && [ "${AMM_ALLOW_HOST_FFMPEG:-}" != "1" ]; then
-    echo "✗ Static ffmpeg ${WANT_FF} could not be fetched and verified. A release ships the"
+    echo "✗ Pinned ffmpeg ${WANT_FF} could not be fetched and verified. A release ships the"
     echo "  pinned build; to package this host's ffmpeg instead (recorded as host-copy in"
     echo "  the build manifest), re-run with AMM_ALLOW_HOST_FFMPEG=1."
     exit 1
 fi
 if [ -z "$ffmpeg_static_ok" ]; then
-    echo "⚠ Static ffmpeg unavailable — falling back to ldd-copying the host build."
+    echo "⚠ Pinned ffmpeg unavailable — falling back to ldd-copying the host build."
     FF_EXCLUDE='^(ld-linux.*|libc|libm|libdl|libpthread|librt|libresolv|libutil)\.so'
     for FTOOL in ffmpeg ffprobe; do
         FT_SRC="$(command -v "$FTOOL" || true)"

@@ -1,42 +1,37 @@
 # Adult Media Manager Docker Container
 
-# ── Stage 1: the same static ffmpeg the deb/rpm/AppImage builds already ship ──
+# ── Stage 1: the same pinned ffmpeg the deb/rpm/AppImage builds already ship ──
 # Debian's `ffmpeg` package drags in 205 packages / ~445 MB installed — libllvm19,
 # mesa, Qt, flite and the rest of the desktop graphics stack — none of which a
-# `-codec copy` remux or a JPEG thumbnail touches. The static build is two
-# self-contained binaries (~152 MB amd64, ~97 MB arm64) and, more importantly, is
-# the EXACT build prepare-build.sh bundles into the native packages: after this,
-# all four targets run byte-identical ffmpeg instead of Docker running Debian's
-# and everyone else running johnvansickle's.
+# `-codec copy` remux or a JPEG thumbnail touches. BtbN's GPL build is two binaries
+# with every codec linked in (they need only glibc 2.28+ and libgcc_s, which the
+# base image has) and is the EXACT build prepare-build.sh bundles into the native
+# packages, so all four targets run byte-identical ffmpeg.
+#
+# BtbN publishes a build every day and keeps each month's last one for about two
+# years; the pin is always a month-end build, so it stays downloadable. It replaced
+# johnvansickle's 7.0.2, whose ffprobe crashed reading MPEG-TS.
 FROM debian:trixie-slim AS ffmpeg
 ARG TARGETARCH
 RUN apt-get update && \
     apt-get install -y --no-install-recommends ca-certificates curl xz-utils && \
     rm -rf /var/lib/apt/lists/*
-# Version and sha256 are the SAME pins as prepare-build.sh — keep them in step.
-# Two URLs in that script's order: upstream serves the current build from
-# releases/ and archives superseded ones under old-releases/. Only the sha decides
-# which is acceptable, so a moved upstream is a hard build failure, never a
-# silently different binary.
-ARG FFMPEG_VERSION=7.0.2
+# The SAME pins as prepare-build.sh — keep them in step (tools/ffmpeg-pin-check.py).
+ARG FFMPEG_RELEASE=autobuild-2026-10-31-12-59
+ARG FFMPEG_BUILD=ffmpeg-n8.1.3-27-g8dca1586f4
+ARG FFMPEG_BRANCH=8.1
 RUN set -eu; \
     case "$TARGETARCH" in \
-      amd64) SHA=abda8d77ce8309141f83ab8edf0596834087c52467f6badf376a6a2a4c87cf67 ;; \
-      arm64) SHA=f4149bb2b0784e30e99bdda85471c9b5930d3402014e934a5098b41d0f7201b1 ;; \
+      amd64) NAME=linux64;    SHA=41e9c565594c390622cf968d82fa4135d9e9a11d06c1515644288cbc844e3380 ;; \
+      arm64) NAME=linuxarm64; SHA=a08c0ee6e1c4e02139344b303002dcc7c37cf125d639f1fbd15dabee40fcb525 ;; \
       *) echo "unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
     esac; \
-    for url in \
-        "https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-${TARGETARCH}-static.tar.xz" \
-        "https://johnvansickle.com/ffmpeg/old-releases/ffmpeg-${FFMPEG_VERSION}-${TARGETARCH}-static.tar.xz"; do \
-      curl -fL -o /tmp/ff.tar.xz "$url" || continue; \
-      if echo "$SHA  /tmp/ff.tar.xz" | sha256sum -c - >/dev/null 2>&1; then break; fi; \
-      rm -f /tmp/ff.tar.xz; \
-    done; \
+    asset="${FFMPEG_BUILD}-${NAME}-gpl-${FFMPEG_BRANCH}"; \
+    curl -fL --retry 3 -o /tmp/ff.tar.xz \
+        "https://github.com/BtbN/FFmpeg-Builds/releases/download/${FFMPEG_RELEASE}/${asset}.tar.xz"; \
     echo "$SHA  /tmp/ff.tar.xz" | sha256sum -c -; \
     mkdir -p /ff; \
-    tar -xJf /tmp/ff.tar.xz -C /ff --strip-components=1 \
-        "ffmpeg-${FFMPEG_VERSION}-${TARGETARCH}-static/ffmpeg" \
-        "ffmpeg-${FFMPEG_VERSION}-${TARGETARCH}-static/ffprobe"
+    tar -xJf /tmp/ff.tar.xz -C /ff --strip-components=2 "${asset}/bin/ffmpeg" "${asset}/bin/ffprobe"
 
 # ── Stage 2: the application image ───────────────────────────────────────────
 FROM python:3.11-slim

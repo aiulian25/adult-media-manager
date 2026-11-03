@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Do the Dockerfile and prepare-build.sh pin the SAME static ffmpeg?
+Do the Dockerfile and prepare-build.sh pin the SAME ffmpeg?
 
     python3 tools/ffmpeg-pin-check.py
 
@@ -8,16 +8,16 @@ Exit 0 = in step, 1 = drifted.
 
 Why this file exists
 --------------------
-Since v1.12.15 all four build targets run the same static ffmpeg: the
-deb/rpm/AppImage get it from `prepare-build.sh`, and the Docker image builds it
-in a first stage from the same upstream tarball. That is the point — Docker used
-to run Debian's ffmpeg while everyone else ran johnvansickle's, so a codec or
-muxer difference could produce a bug reproducible on one target and not another.
+All four build targets run the same pinned ffmpeg: the deb/rpm/AppImage get it
+from `prepare-build.sh`, and the Docker image fetches it in a first stage from the
+same BtbN release. That is the point — Docker used to run Debian's ffmpeg while
+everyone else ran another build, so a codec or muxer difference could produce a
+bug reproducible on one target and not another.
 
-The cost is that the version and both sha256 pins are now written in TWO files.
-Bump one and forget the other and the targets silently diverge again — the build
-still succeeds, the app still works, and the difference only shows up as a weird
-platform-specific media bug much later.
+The cost is that the pins — release, build, branch and one sha256 per
+architecture — are written in TWO files. Bump one and forget the other and the
+targets silently diverge again: the build still succeeds, the app still works,
+and the difference only shows up as a platform-specific media bug much later.
 
 This asserts the two files agree. It reads the pins out of both rather than
 hard-coding them, so bumping ffmpeg in both places keeps it green with no edit
@@ -31,6 +31,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 DOCKERFILE = ROOT / "Dockerfile"
 PREPARE = ROOT / "prepare-build.sh"
+PINS = ("RELEASE", "BUILD", "BRANCH")
+# The Dockerfile names architectures as TARGETARCH does, prepare-build.sh as uname does.
+DOCKER_TO_PREPARE_ARCH = {"amd64": "x86_64", "arm64": "aarch64"}
+PREPARE_CASE_LABEL = {"x86_64": r"\*", "aarch64": "aarch64"}
 
 failures: list[str] = []
 
@@ -45,46 +49,36 @@ def main() -> int:
     docker = DOCKERFILE.read_text(encoding="utf-8")
     prepare = PREPARE.read_text(encoding="utf-8")
 
-    d_version = re.search(r"ARG FFMPEG_VERSION=([0-9][0-9.]*)", docker)
-    p_version = re.search(r'FFSTATIC_VERSION="([0-9][0-9.]*)"', prepare)
-    if not d_version or not p_version:
-        check(False, "both files declare an ffmpeg version",
-              f"Dockerfile={bool(d_version)} prepare-build.sh={bool(p_version)}")
-        return 1
-    check(d_version.group(1) == p_version.group(1), "ffmpeg version matches",
-          f"Dockerfile {d_version.group(1)} vs prepare-build.sh {p_version.group(1)}")
+    for pin in PINS:
+        in_docker = re.search(rf"^ARG FFMPEG_{pin}=(\S+)$", docker, re.M)
+        in_prepare = re.search(rf'^FFSTATIC_{pin}="([^"]+)"$', prepare, re.M)
+        if not in_docker or not in_prepare:
+            check(False, f"both files declare the ffmpeg {pin.lower()}",
+                  f"Dockerfile={bool(in_docker)} prepare-build.sh={bool(in_prepare)}")
+            continue
+        check(in_docker.group(1) == in_prepare.group(1), f"ffmpeg {pin.lower()} matches",
+              f"Dockerfile {in_docker.group(1)} vs prepare-build.sh {in_prepare.group(1)}")
 
-    # prepare-build.sh keys its hashes by uname arch, the Dockerfile by TARGETARCH.
-    arch_alias = {"amd64": "x86_64", "arm64": "aarch64"}
-    d_hashes = dict(re.findall(r"(amd64|arm64)\)\s*SHA=([0-9a-f]{64})", docker))
-    p_hashes = dict(re.findall(r'FFSTATIC_SHA256="([0-9a-f]{64})"', prepare)
-                    and re.findall(r"(aarch64|x86_64)\)[^;]*?FFSTATIC_SHA256=\"([0-9a-f]{64})\"",
-                                   prepare, re.S))
-    if not p_hashes:  # layout differs — fall back to order-independent set compare
-        p_hashes = {"?": h for h in re.findall(r'FFSTATIC_SHA256="([0-9a-f]{64})"', prepare)}
-
-    check(len(d_hashes) == 2, "Dockerfile pins both architectures",
-          f"found {sorted(d_hashes)}")
-
-    prepare_all = set(re.findall(r'FFSTATIC_SHA256="([0-9a-f]{64})"', prepare))
-    for arch, sha in sorted(d_hashes.items()):
-        check(sha in prepare_all,
-              f"{arch} sha256 is also pinned in prepare-build.sh ({arch_alias.get(arch, arch)})",
-              f"{sha[:16]}…")
-
-    extra = prepare_all - set(d_hashes.values())
-    if extra:
-        check(False, "prepare-build.sh pins a hash the Dockerfile does not",
-              ", ".join(h[:16] + "…" for h in sorted(extra)))
+    docker_hashes = dict(re.findall(r"(amd64|arm64)\)\s*NAME=\w+;\s*SHA=([0-9a-f]{64})", docker))
+    check(sorted(docker_hashes) == sorted(DOCKER_TO_PREPARE_ARCH), "Dockerfile pins both architectures",
+          f"found {sorted(docker_hashes)}")
+    for docker_arch, prepare_arch in DOCKER_TO_PREPARE_ARCH.items():
+        label = PREPARE_CASE_LABEL[prepare_arch]
+        in_prepare = re.search(rf'^\s*{label}\)\s*FFSTATIC_ARCHNAME="\w+"\s*\n\s*FFSTATIC_SHA256="([0-9a-f]{{64}})"',
+                               prepare, re.M)
+        prepared = in_prepare.group(1) if in_prepare else None
+        check(prepared is not None and prepared == docker_hashes.get(docker_arch),
+              f"{docker_arch} sha256 is the same in prepare-build.sh ({prepare_arch})",
+              f"{(docker_hashes.get(docker_arch) or '?')[:16]}… vs {(prepared or '?')[:16]}…")
     return 1 if failures else 0
 
 
 if __name__ == "__main__":
-    print("static ffmpeg pins — Dockerfile vs prepare-build.sh")
+    print("pinned ffmpeg — Dockerfile vs prepare-build.sh")
     code = main()
     if failures:
         print(f"\nDRIFT — {len(failures)} mismatch(es). Docker and the native packages would "
-              f"ship DIFFERENT ffmpeg builds; update both files to the same version + hashes.")
+              f"ship DIFFERENT ffmpeg builds; update both files to the same pins.")
     else:
-        print("\nOK — every build target ships the same static ffmpeg.")
+        print("\nOK — every build target ships the same ffmpeg.")
     sys.exit(code)
