@@ -6322,6 +6322,15 @@ class ThumbnailRequest(BaseModel):
         return str(p)
 
 
+# The editor's picker shows small previews; the frame saved as a poster keeps the
+# video's own resolution, cut from the middle to the 2:3 shape players show
+# posters in. Both sides stay even, which JPEG chroma subsampling needs.
+_THUMBNAIL_PREVIEW_WIDTH = 320
+_THUMBNAIL_PREVIEW_NAME = "thumb_{index}.jpg"
+_THUMBNAIL_POSTER_NAME = "poster_{index}.jpg"
+_POSTER_CROP = "crop='min(iw,trunc(ih*2/3/2)*2)':'min(ih,trunc(iw*3/2/2)*2)'"
+
+
 def _thumbnail_dir_for(file_path: Path) -> Path:
     """Collision-free thumbnail directory for one video (roadmap-2 F1).
 
@@ -6384,17 +6393,19 @@ def extract_thumbnails(request: ThumbnailRequest):
             frame could not be written (e.g. a timestamp past a truncated file)."""
             idx, pct = job
             timestamp = duration * pct
-            thumb_path = thumbnail_dir / f"thumb_{idx}.jpg"
+            thumb_path = thumbnail_dir / _THUMBNAIL_PREVIEW_NAME.format(index=idx)
+            poster_path = thumbnail_dir / _THUMBNAIL_POSTER_NAME.format(index=idx)
 
-            # Extract frame with ffmpeg
+            # One decode, two files: the preview and the full-size poster.
             ffmpeg_cmd = [
                 ffmpeg_path(), "-hide_banner", "-loglevel", "error", "-y",
                 "-ss", str(timestamp),
                 "-i", str(file_path),
-                "-vframes", "1",
-                "-q:v", "2",
-                "-vf", "scale=320:-1",
-                str(thumb_path)
+                "-filter_complex",
+                (f"[0:v:0]split=2[full][small];[small]scale={_THUMBNAIL_PREVIEW_WIDTH}:-1[preview];"
+                 f"[full]{_POSTER_CROP}[poster]"),
+                "-map", "[poster]", "-frames:v", "1", "-q:v", "2", str(poster_path),
+                "-map", "[preview]", "-frames:v", "1", "-q:v", "2", str(thumb_path),
             ]
 
             subprocess.run(ffmpeg_cmd, capture_output=True, timeout=30, check=True)
@@ -8017,7 +8028,10 @@ async def _save_manual_claimed(req: ManualMetadataRequest, operation_id: str, it
     thumbnail_url = None
     if req.thumbnail_index is not None:
         thumbnail_dir = orig_thumb_dir   # generated under the PRE-rename path
-        source_thumb = thumbnail_dir / f"thumb_{req.thumbnail_index}.jpg"
+        source_thumb = thumbnail_dir / _THUMBNAIL_PREVIEW_NAME.format(index=req.thumbnail_index)
+        # Frames extracted before the poster existed have only the preview.
+        poster_frame = thumbnail_dir / _THUMBNAIL_POSTER_NAME.format(index=req.thumbnail_index)
+        poster_source = poster_frame if poster_frame.exists() else source_thumb
         if source_thumb.exists():
             dest_thumb = thumbnail_dir / "selected.jpg"
             shutil.copy2(source_thumb, dest_thumb)
@@ -8025,7 +8039,7 @@ async def _save_manual_claimed(req: ManualMetadataRequest, operation_id: str, it
             if poster_wanted:
                 try:
                     poster_dest = file_path.with_name(file_path.stem + "-poster.jpg")
-                    _write_sidecar(poster_dest, source_thumb.read_bytes())
+                    _write_sidecar(poster_dest, poster_source.read_bytes())
                     metadata["poster_path"] = poster_dest.name
                 except Exception as poster_err:
                     # Never fail the save because the poster copy failed (e.g. a

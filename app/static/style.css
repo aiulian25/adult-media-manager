@@ -1335,6 +1335,23 @@ input.input-error {
     display: block;
 }
 
+/* What the 2:3 poster keeps of the frame (_POSTER_CROP in main.py); the rest is dimmed.
+   ponytail: exact for 16:9 videos, the cell's own shape; for other shapes it is approximate,
+   measure the image if that matters. */
+.thumbnail-option::after {
+    content: '';
+    position: absolute;
+    top: 0;
+    left: 50%;
+    height: 100%;
+    aspect-ratio: 2 / 3;
+    transform: translateX(-50%);
+    box-shadow: 0 0 0 100vmax rgba(0, 0, 0, 0.45);
+    outline: 1px dashed rgba(255, 255, 255, 0.6);
+    outline-offset: -1px;
+    pointer-events: none;
+}
+
 .thumbnail-option:hover {
     border-color: var(--primary);
     transform: scale(1.05);
@@ -1347,6 +1364,7 @@ input.input-error {
 
 .thumbnail-option .timestamp {
     position: absolute;
+    z-index: 1;
     bottom: 5px;
     right: 5px;
     background: rgba(0, 0, 0, 0.7);

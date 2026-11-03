@@ -1,6 +1,10 @@
-"""Sidecar-only modes write exactly the files they name, and a missing poster is reported."""
+"""Sidecar-only modes write exactly the files they name, and a missing poster is reported.
+A frame chosen in the manual editor becomes a full-resolution 2:3 poster, not its preview."""
 
+import json
 import os
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -89,6 +93,30 @@ class SidecarModeTest(unittest.TestCase):
         self.assertIn("has none", row["detail"])
         row = self.rename("nfo_only", {**SCENE, "poster_url": ""})
         self.assertEqual(row["status"], "done", "a scene without art is not a problem when the NFO is the job")
+
+    def size(self, image):
+        probe = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=width,height", "-of", "json",
+                                str(image)], capture_output=True, text=True, check=True)
+        stream = json.loads(probe.stdout)["streams"][0]
+        return stream["width"], stream["height"]
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "needs ffmpeg")
+    def test_a_chosen_frame_is_saved_as_a_full_resolution_2_by_3_poster(self):
+        # A wide video loses its sides, a tall one its top and bottom.
+        for source, poster in (("1280x720", (480, 720)), ("400x900", (400, 600))):
+            with self.subTest(source):
+                subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi",
+                                "-i", f"testsrc=s={source}:d=2", "-c:v", "mpeg4", str(self.video)], check=True)
+                frames = self.client.post("/api/extract-thumbnails", json={"file_path": str(self.video)})
+                self.assertEqual(frames.status_code, 200, frames.text)
+                chosen = frames.json()["thumbnails"][0]
+                self.assertEqual(self.size(chosen["path"])[0], main._THUMBNAIL_PREVIEW_WIDTH,
+                                 "the picker stays light")
+                response = self.client.post("/api/save-manual-metadata", json={
+                    "file_path": str(self.video), "title": "Scene Title", "embed_mode": "poster_only",
+                    "thumbnail_index": chosen["index"]})
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(self.size(self.poster), poster)
 
     def test_a_manual_save_in_poster_only_mode_writes_just_the_poster(self):
         response = self.client.post("/api/save-manual-metadata", json={
