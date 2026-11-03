@@ -9,6 +9,7 @@ import asyncio
 import http.server
 import os
 import shutil
+import socket
 import ssl
 import subprocess
 import tempfile
@@ -107,6 +108,38 @@ class DestinationTest(unittest.TestCase):
     def test_an_ipv6_address_is_bracketed(self):
         fetch("https://cdn.example/p.png", self.handler, addresses=["2606:2800:220:1::1"])
         self.assertEqual(self.requests[0].url.host, "2606:2800:220:1::1")
+
+    def test_an_unconnectable_address_falls_through_to_the_next(self):
+        # A host that answers IPv6 first, on a network without IPv6 (Docker's default).
+        unreachable = "2606:2800:220:1::1"
+
+        def handler(request):
+            self.requests.append(request)
+            if request.url.host == unreachable:
+                raise httpx.ConnectError("Network is unreachable", request=request)
+            return image(request)
+        self.assertEqual(fetch("https://cdn.example/p.png", handler, addresses=[unreachable, PUBLIC]), PNG)
+        self.assertEqual([request.url.host for request in self.requests], [unreachable, PUBLIC])
+
+    def test_no_reachable_address_is_unreachable(self):
+        def handler(request):
+            raise httpx.ConnectError("Network is unreachable", request=request)
+        with self.assertRaises(ImageFetchRefused) as refused:
+            fetch("https://cdn.example/p.png", handler, addresses=["2606:2800:220:1::1", PUBLIC])
+        self.assertEqual(str(refused.exception), image_fetcher.REASON_UNREACHABLE)
+
+    def test_the_resolver_keeps_the_system_order(self):
+        answers = [(socket.AF_INET, None, None, "", (PUBLIC, 443)),
+                   (socket.AF_INET6, None, None, "", ("2606:2800:220:1::1", 443, 0, 0)),
+                   (socket.AF_INET, None, None, "", (PUBLIC, 443))]
+
+        async def getaddrinfo(*_arguments, **_options):
+            return answers
+
+        async def resolve():
+            with mock.patch.object(asyncio.get_running_loop(), "getaddrinfo", getaddrinfo):
+                return await image_fetcher._resolve("cdn.example", 443)
+        self.assertEqual(asyncio.run(resolve()), [PUBLIC, "2606:2800:220:1::1"])
 
     def test_malformed_urls(self):
         for url in ("ftp://cdn.example/p.png", "https://user:secret@cdn.example/p.png", "https:///p.png",
