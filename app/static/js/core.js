@@ -929,7 +929,8 @@ function _showResumeBanner() {
         btnResume.disabled = true;
         await _discoverEmbedJobs();
         if (typeof _embedJobActive === 'function' && _embedJobActive()) return;
-        banner.remove();
+        // By id: discovery may have drawn a new banner while this click waited.
+        document.getElementById('resume-banner')?.remove();
         // The policy the batch was accepted with; a queue saved before it was recorded uses today's.
         _doRename(savedQueue.operations, savedQueue.actionType, savedQueue.embedMode || 'embed', savedQueue.batchId,
                   savedQueue.onConflict || _conflictPolicy());

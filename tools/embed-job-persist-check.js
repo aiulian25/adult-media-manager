@@ -110,6 +110,7 @@ function drive({ opCount, idsPerChunk }) {
         _polled: null,
         _newOperationId: () => 'stub-operation-id',
         _conflictPolicy: () => 'suffix',
+        _finishResumedQueue() {},
     };
     sandbox.window = sandbox;
     vm.createContext(sandbox);

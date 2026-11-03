@@ -367,6 +367,16 @@ function _conflictPolicy() {
     return document.getElementById('conflict-policy')?.value || CONFLICT_POLICY_DEFAULT;
 }
 
+/** A resumed batch small enough for one request is done: its saved queue goes,
+ *  and so does the banner offering it. Only that batch's queue — a different
+ *  interrupted batch stays resumable. */
+function _finishResumedQueue(batchId) {
+    const saved = _loadRenameQueue();
+    if (!saved || saved.batchId !== batchId) return;
+    _saveRenameQueue([], saved.actionType);
+    _showResumeBanner();
+}
+
 /** Return a saved resume queue, or null. */
 function _loadRenameQueue() {
     try {
@@ -443,6 +453,7 @@ async function _doRename(operations, actionType, embedMode = 'embed', batchId = 
             displayRenameResults(data.results);
             if (actionType !== 'test') {
                 _applyRenameResults(data.results, data.embed_job_id);
+                _finishResumedQueue(batchId);
             } else {
                 setTimeout(() => { statusBar.classList.add('hidden'); progressFill.style.width = '0%'; }, 3000);
             }

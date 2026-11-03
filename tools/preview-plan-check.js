@@ -145,6 +145,27 @@ const later = ms => new Promise(resolve => setTimeout(resolve, ms));
         for (let waited = 0; !sent.renames.length && waited < WAIT.timeout; waited += WAIT.polling) await later(WAIT.polling);
         check(sent.renames.length > 0 && sent.renames.every(body => body.on_conflict === 'suffix'),
               'a resumed batch uses the policy it was saved with', sent.renames.map(body => body.on_conflict).join(','));
+        await page.waitForFunction(() => !btnRename.disabled, WAIT);
+        const afterResume = await page.evaluate(() => ({
+            queue: localStorage.getItem(RENAME_QUEUE_KEY), banner: !!document.getElementById('resume-banner') }));
+        check(afterResume.queue === null && !afterResume.banner,
+              'once a small resumed batch has run, its queue and the Resume banner are gone', JSON.stringify(afterResume));
+
+        // ── A different small rename leaves an interrupted batch resumable ──
+        sent.renames.length = 0;
+        const kept = await page.evaluate(async () => {
+            const waiting = [{ old_path: '/synthetic/Waiting.mp4', scene_data: { title: 'Waiting' },
+                               file_data: { path: '/synthetic/Waiting.mp4' }, template: '{scene}', flat: false }];
+            _saveRenameQueue(waiting, 'move', 'embed', 'interrupted-batch', 'suffix');
+            await _doRename([{ old_path: '/synthetic/Other.mp4', scene_data: { title: 'Other' },
+                               file_data: { path: '/synthetic/Other.mp4' }, template: '{scene}', flat: false }],
+                            'move', 'embed', 'another-batch', 'suffix');
+            const queue = JSON.parse(localStorage.getItem(RENAME_QUEUE_KEY) || 'null');
+            _saveRenameQueue([], 'move');
+            return queue && queue.batchId;
+        });
+        check(sent.renames.length === 1 && kept === 'interrupted-batch',
+              "a different small rename does not clear another batch's queue", String(kept));
     } finally {
         await browser.close();
     }
