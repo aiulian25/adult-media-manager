@@ -37,7 +37,7 @@ const sandbox = {
 };
 vm.createContext(sandbox);
 vm.runInContext(['_matchBadge', '_fingerprintBadge', '_fingerprintNeedsReview', '_matchCategory',
-                 'selectHighConfidence'].map(extract).join('\n\n')
+                 '_awaitsRename', 'selectHighConfidence'].map(extract).join('\n\n')
                 + '\nthis.selected = () => selectedMatchIndices;', sandbox);
 
 const failures = [];

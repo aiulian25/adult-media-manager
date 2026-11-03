@@ -565,40 +565,46 @@ function _applyRenameResults(results, embedJobId) {
 
 /**
  * Render unmatched files in a prominent panel prepended to resultsContainer
- * and scroll to it so the user sees them without any manual action.
+ * and scroll to it so the user sees them without any manual action, with a
+ * count of the matched files the rename left out.
  * Called after rename (no embed) and after embed polling completes.
  */
 function _showUnmatchedPanel() {
-    if (matchedResults.length === 0) return;
-
     // Remove any previously injected unmatched panel to avoid duplicates.
-    const old = document.getElementById('unmatched-panel');
-    if (old) old.remove();
+    document.getElementById('unmatched-panel')?.remove();
+    const unmatched = matchedResults.filter(r => !r.match);
+    const notRenamed = matchedResults.filter(_awaitsRename);
+    if (unmatched.length === 0 && notRenamed.length === 0) return;
 
     // Built with DOM APIs + addEventListener, NOT innerHTML with an inline
     // onclick carrying a JSON-serialised filename: that put user/API-supplied
     // text into an HTML attribute + JS context at once (one stray quote away
     // from breaking out). Same discipline as addChipToList in manual.js.
-    const remaining = matchedResults.length;
     const panel = document.createElement('div');
     panel.id = 'unmatched-panel';
     panel.className = 'glass-panel unmatched-section';
 
-    // Header in the embed-queue idiom: glyph · title · muted count · action.
+    // Header in the embed-queue idiom: glyph · title · muted counts · action.
     const header = document.createElement('div');
     header.className = 'um-head';
-    const glyph = document.createElement('span');
-    glyph.className = 'um-glyph';
-    glyph.textContent = '⚠';
-    header.appendChild(glyph);
-    const title = document.createElement('b');
-    title.className = 'um-title';
-    title.textContent = t('rename.unmatched_section');
-    header.appendChild(title);
-    const count = document.createElement('span');
-    count.className = 'um-count';
-    count.textContent = t('rename.unmatched_title', { n: remaining });
-    header.appendChild(count);
+    if (unmatched.length) {
+        const glyph = document.createElement('span');
+        glyph.className = 'um-glyph';
+        glyph.textContent = '⚠';
+        const title = document.createElement('b');
+        title.className = 'um-title';
+        title.textContent = t('rename.unmatched_section');
+        const count = document.createElement('span');
+        count.className = 'um-count';
+        count.textContent = t('rename.unmatched_title', { n: unmatched.length });
+        header.append(glyph, title, count);
+    }
+    if (notRenamed.length) {
+        const waiting = document.createElement('span');
+        waiting.className = 'um-count um-not-renamed';
+        waiting.textContent = t('rename.matched_not_renamed', { n: notRenamed.length });
+        header.appendChild(waiting);
+    }
     const spacer = document.createElement('span');
     spacer.className = 'um-spacer';
     header.appendChild(spacer);
@@ -619,7 +625,7 @@ function _showUnmatchedPanel() {
     // unmatched set can't push the embed queue and results off-screen.
     const list = document.createElement('div');
     list.className = 'um-list';
-    matchedResults.forEach((r) => {
+    unmatched.forEach((r) => {
         const item = document.createElement('div');
         item.className = 'um-row';
         const g = document.createElement('span');
@@ -641,7 +647,7 @@ function _showUnmatchedPanel() {
         item.appendChild(edit);
         list.appendChild(item);
     });
-    panel.appendChild(list);
+    if (unmatched.length) panel.appendChild(list);
 
     // Prepend above the rename results so it's immediately visible
     resultsContainer.prepend(panel);

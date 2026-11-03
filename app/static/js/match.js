@@ -1022,8 +1022,8 @@ function _renderOrderNote(noteEl, result, index) {
     const manual = strip && result.performer_order_manual === true;
     const autoSort = strip && (localStorage.getItem('amm_performer_order') || 'female_first') === 'female_first';
     // Per-file answer to the toolbar's "Output matches the original path":
-    // amber pill on exactly the cards whose rename would be a no-op, so the
-    // user can untick them (or change template/preset/order) and move on.
+    // amber pill on exactly the cards whose name won't change. The file stays
+    // put but still gets its metadata, so the user can leave it or untick it.
     const willSkip = result._preview_same === true;
     if (!manual && !autoSort && !willSkip) { noteEl.hidden = true; noteEl.textContent = ''; return; }
     noteEl.textContent = '';
@@ -1148,6 +1148,12 @@ function removeMatchedFile(path) {
 const MATCH_REVIEW_COVERAGE_MIN = 0.5;
 let matchFilter = 'all';   // all | review | high | confirmed | unmatched
 
+/** Matched and not yet written. A manual save already wrote the file, so a bulk
+ *  pick leaves it out; ticking it by hand still renames it again. */
+function _awaitsRename(result) {
+    return Boolean(result.match) && !result.match.manual_entry;
+}
+
 function _matchCategory(result) {
     if (!result.match) return 'unmatched';
     if (result.user_confirmed) return 'confirmed';
@@ -1187,7 +1193,7 @@ function displayMatches(resetSelection = true) {
     // list; filter/select re-renders pass false to preserve both.
     if (resetSelection) {
         selectedMatchIndices = new Set(
-            matchedResults.map((r, i) => r.match ? i : null).filter(i => i !== null)
+            matchedResults.map((r, i) => _awaitsRename(r) ? i : null).filter(i => i !== null)
         );
         matchFilter = 'all';
     }
@@ -1264,7 +1270,7 @@ function setMatchFilter(value) {
 function selectHighConfidence() {
     selectedMatchIndices = new Set(
         matchedResults
-            .map((r, i) => (r.match && _matchCategory(r) === 'high') ? i : null)
+            .map((r, i) => (_awaitsRename(r) && _matchCategory(r) === 'high') ? i : null)
             .filter(i => i !== null)
     );
     displayMatches(false);   // re-render so checkbox states reflect the new set

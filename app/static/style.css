@@ -2741,6 +2741,7 @@ html.is-native .fusion-bar {
 .um-title { font-size: 0.9rem; }
 .um-count { font-size: 0.78rem; color: var(--text-muted); font-variant-numeric: tabular-nums; }
 .um-spacer { flex: 1; }
+.um-count + .um-count::before { content: '·'; margin-right: 10px; }
 .um-cta { flex: none; font-size: 12px; padding: 5px 12px; white-space: nowrap; }
 .um-list {
     display: flex;
