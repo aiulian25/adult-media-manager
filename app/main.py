@@ -51,11 +51,12 @@ from app.core.matcher import (
     _performer_pair_score, PARTIAL_NAME_SCORE as _PARTIAL_NAME_SCORE,
 )
 from app.core.formatter import (
-    apply_template, build_new_path, TEMPLATES, TEMPLATE_VARS, extract_template_vars,
+    apply_template, build_new_path, TEMPLATES, TEMPLATE_VARS, UnusableName, extract_template_vars,
 )
 from app.core.api_guard import ApiGuard, ApiGuardMiddleware, SESSION_COOKIE, SESSION_PATH
 from app.core.path_policy import FORBIDDEN_MESSAGE, is_path_allowed
 from app.core.renamer import (
+    COLLISION_REFUSED, COLLISION_SKIPPED, TARGET_EXISTS_MESSAGE,
     execute_rename, execute_rename_with_companions, resolve_collision,
     RenameAction, RenameResult,
     plan_companions, read_result_identity,
@@ -1460,6 +1461,8 @@ class ManualMetadataRequest(BaseModel):
     template: Optional[str] = None
     flat: bool = False
     on_conflict: str = "suffix"
+    # The same cap the batch rename and every preview use (F18).
+    performer_limit: Optional[int] = None
     # R05: per-field choices from the editor's "Sources and changes", and what
     # each provider said. None = this client does not manage choices (older
     # pages, scripts): the file's recorded choices stay exactly as they are.
@@ -3404,7 +3407,13 @@ async def preview_paths(req: PreviewPathsRequest):
 
         bindings = extract_template_vars(
             scene_data, file_data, operation.get("performer_limit"))
-        new_path = build_new_path(old_path, tmpl, bindings)
+        unknown_vars = sorted(set(_TEMPLATE_TOKEN_RE.findall(tmpl)) - TEMPLATE_VARS)
+        try:
+            new_path = build_new_path(old_path, tmpl, bindings)
+        except UnusableName:
+            results.append({"old_path": str(old_path), "new_path": None, "same_as_source": False,
+                            "degenerate": True, "unknown_vars": unknown_vars})
+            continue
         if flat:
             new_path = old_path.parent / new_path.name
 
@@ -3412,15 +3421,13 @@ async def preview_paths(req: PreviewPathsRequest):
         # render to empty (formatter.apply_template), so the UI warns about them
         # before a rename rather than after.  Validated against TEMPLATE_VARS,
         # the formatter's own canonical list, so this can never drift.
-        unknown_vars = sorted(set(_TEMPLATE_TOKEN_RE.findall(tmpl)) - TEMPLATE_VARS)
-
         results.append({
             "old_path":       str(old_path),
             "new_path":       str(new_path),
             # True when the template produced no effective change
             "same_as_source": new_path.resolve() == old_path.resolve(),
-            # True when the generated stem is blank / dot / dotdot
-            "degenerate":     new_path.stem in ("", ".", ".."),
+            # The template left no usable file name (build_new_path refuses those)
+            "degenerate":     False,
             # Placeholder names not recognised by the formatter (render to empty)
             "unknown_vars":   unknown_vars,
         })
@@ -3558,7 +3565,15 @@ async def _perform_rename(req: RenameRequest, background_tasks: BackgroundTasks,
         # F10: byte-budget truncation is reported so the preflight modal can
         # say "N names shortened" instead of the user discovering it post-hoc.
         path_report: dict = {}
-        new_path = build_new_path(old_path, tmpl, bindings, report=path_report)
+        try:
+            new_path = build_new_path(old_path, tmpl, bindings, report=path_report)
+        except UnusableName as unusable:
+            result = RenameResult(success=False, old_path=old_path, new_path=None, action=action,
+                                  error=str(unusable))
+            result.truncated = False
+            result.collision_resolved = False
+            phase1.append((result, old_path, {}, None))
+            continue
         if flat:
             new_path = old_path.parent / new_path.name
         if not _is_allowed_path(new_path):
@@ -3572,10 +3587,14 @@ async def _perform_rename(req: RenameRequest, background_tasks: BackgroundTasks,
         resolved_target, skip_code, collision_resolved = resolve_collision(
             old_path, new_path, req.on_conflict, reserved | _path_claims.held())
         if resolved_target is None:
-            if skip_code == "target_exists":
+            if skip_code == COLLISION_SKIPPED:
                 result = RenameResult(
                     success=False, old_path=old_path, new_path=new_path,
-                    action=action, error=None, skipped="target_exists")
+                    action=action, error=None, skipped=COLLISION_SKIPPED)
+            elif skip_code == COLLISION_REFUSED:
+                result = RenameResult(
+                    success=False, old_path=old_path, new_path=new_path,
+                    action=action, error=TARGET_EXISTS_MESSAGE.format(path=new_path))
             else:  # no_free_suffix — a real error, every (2)..(99) slot taken
                 result = RenameResult(
                     success=False, old_path=old_path, new_path=new_path,
@@ -7877,8 +7896,12 @@ async def _save_manual_claimed(req: ManualMetadataRequest, operation_id: str, it
             "quality": req.quality or "",
         }
         bindings = extract_template_vars(
-            scene_for_tmpl, {"path": str(file_path), "filename": file_path.name}, None)
-        target = build_new_path(file_path, req.template, bindings)
+            scene_for_tmpl, {"path": str(file_path), "filename": file_path.name}, req.performer_limit)
+        try:
+            target = build_new_path(file_path, req.template, bindings)
+        except UnusableName as unusable:
+            target = file_path            # nothing to rename to; the metadata is still saved
+            rename_note = str(unusable)
         if req.flat:
             target = file_path.parent / target.name
         if not _is_allowed_path(target):
@@ -7889,7 +7912,8 @@ async def _save_manual_claimed(req: ManualMetadataRequest, operation_id: str, it
                 file_path, target, req.on_conflict, _path_claims.held())
             planned_companions = plan_companions(file_path, resolved) if resolved else []
             if resolved is None:
-                rename_note = skip_code or "target exists — rename skipped"
+                rename_note = (TARGET_EXISTS_MESSAGE.format(path=target) if skip_code == COLLISION_REFUSED
+                               else skip_code or "target exists — rename skipped")
             elif not _path_claims.claim(operation_id, [
                     resolved, *chain.from_iterable(planned_companions)]):
                 rename_note = PATH_BUSY_MESSAGE

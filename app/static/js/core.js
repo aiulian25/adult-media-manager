@@ -262,6 +262,7 @@ function _applyEmbedMode(mode) {
 const templatePreviewEl = document.getElementById('template-preview');
 const templateWarningEl = document.getElementById('template-warning');
 let _templatePreviewTimer = null;
+let _templatePreviewGeneration = 0;   // only the newest request may paint the preview (F18)
 
 /** Render (or clear) the template warning line below the preview. */
 function _setTemplateWarning(text) {
@@ -441,6 +442,7 @@ function updateTemplatePreview() {
 
     const op = _samplePreviewOp();
     if (!op) {
+        ++_templatePreviewGeneration;   // a reply still on its way must not overwrite this
         templatePreviewEl.textContent = t('template.preview_none');
         templatePreviewEl.className = 'template-preview is-hint';
         _setTemplateWarning(unknownMsg || flatPerfMsg);
@@ -453,8 +455,11 @@ function updateTemplatePreview() {
             file_data: previewFileData(op.file_data),
             template: template.value,
             flat: flatRename.checked,
+            performer_limit: op.performer_limit,
         }],
     };
+    const generation = ++_templatePreviewGeneration;
+    const current = () => generation === _templatePreviewGeneration;
     fetch('/api/preview-paths', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -462,6 +467,7 @@ function updateTemplatePreview() {
     })
         .then(r => r.ok ? r.json() : null)
         .then(data => {
+            if (!current()) return;
             const p = data && data.previews && data.previews[0];
 
             // Warning line: unknown vars first, then "no change" (same as source).
@@ -481,6 +487,7 @@ function updateTemplatePreview() {
             templatePreviewEl.className = 'template-preview';
         })
         .catch(() => {
+            if (!current()) return;
             templatePreviewEl.textContent = '';
             templatePreviewEl.className = 'template-preview';
             _setTemplateWarning(unknownMsg || flatPerfMsg);
@@ -923,7 +930,9 @@ function _showResumeBanner() {
         await _discoverEmbedJobs();
         if (typeof _embedJobActive === 'function' && _embedJobActive()) return;
         banner.remove();
-        _doRename(savedQueue.operations, savedQueue.actionType, savedQueue.embedMode || 'embed', savedQueue.batchId);
+        // The policy the batch was accepted with; a queue saved before it was recorded uses today's.
+        _doRename(savedQueue.operations, savedQueue.actionType, savedQueue.embedMode || 'embed', savedQueue.batchId,
+                  savedQueue.onConflict || _conflictPolicy());
     });
 
     const btnDiscard = document.createElement('button');

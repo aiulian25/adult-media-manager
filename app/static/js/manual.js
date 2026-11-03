@@ -748,7 +748,8 @@ async function saveManualMetadata() {
         rename: document.getElementById('manual-rename-template')?.checked === true,
         template: template.value,
         flat: flatRename.checked,
-        on_conflict: document.getElementById('conflict-policy')?.value || 'suffix'
+        on_conflict: _conflictPolicy(),
+        performer_limit: _performerLimit(),
     };
 
     // Close modal immediately — the save continues in the background, bound to this file.

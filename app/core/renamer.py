@@ -16,6 +16,11 @@ from app.core.operations import file_identity
 from app.core.path_policy import FORBIDDEN_MESSAGE
 
 SOURCE_CHANGED_MESSAGE = "The source file changed before it could be moved."
+TARGET_EXISTS_MESSAGE = "Target file already exists: {path}"
+# resolve_collision codes for a target it will not use.
+COLLISION_SKIPPED = "target_exists"
+COLLISION_REFUSED = "target_exists_refused"
+COLLISION_NO_FREE_SUFFIX = "no_free_suffix"
 
 
 # Non-subtitle sidecar files that belong to a video and should travel with it on
@@ -79,8 +84,9 @@ def resolve_collision(
         the byte budget for exactly this suffix) → ``(cand, None, True)``;
         exhausted → ``(None, "no_free_suffix", False)``
       • policy ``"skip"``       → ``(None, "target_exists", False)``
-      • policy ``"fail"``       → ``(new_path, None, False)`` — execute_rename
-        then fails with today's exact "Target file already exists" error.
+      • policy ``"fail"``       → ``(None, "target_exists_refused", False)``, which the
+        caller reports as TARGET_EXISTS_MESSAGE. Deciding it here, not when the move
+        runs, gives a dry run the same answer as the rename (F18).
     """
     try:
         if old_path.resolve() == new_path.resolve():
@@ -88,15 +94,17 @@ def resolve_collision(
     except OSError:
         pass
     collides = new_path.exists() or str(new_path) in reserved
-    if not collides or policy == "fail":
+    if not collides:
         return new_path, None, False
+    if policy == "fail":
+        return None, COLLISION_REFUSED, False
     if policy == "skip":
-        return None, "target_exists", False
+        return None, COLLISION_SKIPPED, False
     for n in range(2, 100):
         cand = new_path.with_name(f"{new_path.stem} ({n}){new_path.suffix}")
         if not cand.exists() and str(cand) not in reserved:
             return cand, None, True
-    return None, "no_free_suffix", False
+    return None, COLLISION_NO_FREE_SUFFIX, False
 
 
 def read_result_identity(path: Path) -> Optional[FileIdentity]:
@@ -179,7 +187,7 @@ def execute_rename(
                 old_path=old_path,
                 new_path=new_path,
                 action=action,
-                error=f"Target file already exists: {new_path}"
+                error=TARGET_EXISTS_MESSAGE.format(path=new_path)
             )
         
         # Guard: destination must not already be a directory (shutil.move has

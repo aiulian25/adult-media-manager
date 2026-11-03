@@ -355,6 +355,14 @@ Revert only acts on the file the operation actually produced. If that file has c
 | `{code}` | Studio's canonical scene code (StashDB) | `SPE028_s04` |
 | `{ext}` | File extension | `mp4`, `mkv` |
 
+### What the preview promises
+
+- **The preview is the plan.** A rename runs with the conflict policy (Auto-number, Skip existing, Fail), template, flat setting and **Max performers** it was previewed with, in every chunk of a large batch. Changing the toolbar while the preview is open or the batch is running changes only the next batch. A resumed batch keeps the policy it started with.
+- **The preview shows what each policy will do.** With **Fail**, a target that already exists is reported in the preview, not only when the rename runs.
+- **The previews follow Max performers too.** The toolbar example, the name on each card and a manual save's rename all use it. A preview overtaken by a newer one is never shown.
+- **A file is never given a made-up name.** If the file-name part of the template has no letter or digit once unusable characters are removed, the file is refused with the reason, in the preview and in the rename. This covers a template like `***`, an empty `{scene}` in `{site}/{scene}`, or `{performers} - {scene}` with nothing to fill it, and nothing is moved. A folder part that comes out empty is simply left out.
+- **A manual save** that can't produce a name still saves the metadata, and says why it did not rename.
+
 ---
 
 ## Privacy & Security

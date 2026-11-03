@@ -30,12 +30,15 @@ async function renameFiles() {
         return;
     }
     
+    // The plan is fixed here: what the preview shows is what every chunk runs,
+    // even if the toolbar changes while the preview or the batch is open (F18).
     const actionType = action.value;
     const embedMode  = _getEmbedMode();
+    const onConflict = _conflictPolicy();
 
     if (actionType === 'test') {
         // Test mode: just run and display — no pre-flight needed
-        _doRename(operations, actionType, embedMode);
+        _doRename(operations, actionType, embedMode, undefined, onConflict);
         return;
     }
 
@@ -88,11 +91,11 @@ async function renameFiles() {
             method: 'POST',
             headers: {'Content-Type': 'application/json'},
             // The mode decides which files a rename can serve, so the preview needs it too.
-            body: JSON.stringify({ operations, action: 'test', embed_mode: embedMode })
+            body: JSON.stringify({ operations, action: 'test', embed_mode: embedMode, on_conflict: onConflict })
         });
         if (!res.ok) throw new Error((await res.json()).detail || 'Preview failed');
         const preview = await res.json();
-        _showRenamePreviewModal(preview.results, operations, actionType, embedMode);
+        _showRenamePreviewModal(preview.results, operations, actionType, embedMode, onConflict);
     } catch (err) {
         showStatus(t('error.preview', { message: err.message }), 'error');
     } finally {
@@ -107,7 +110,7 @@ async function renameFiles() {
  * Lists every From→To path (and any errors from the test pass).
  * If the user clicks Proceed, fires _doRename with the real action.
  */
-function _showRenamePreviewModal(testResults, operations, actionType, embedMode = 'embed') {
+function _showRenamePreviewModal(testResults, operations, actionType, embedMode = 'embed', onConflict = _conflictPolicy()) {
     const modal     = document.getElementById('preview-modal');
     const list      = document.getElementById('preview-modal-list');
     const notes     = document.getElementById('preview-modal-notes');
@@ -276,7 +279,7 @@ function _showRenamePreviewModal(testResults, operations, actionType, embedMode 
     }
     function handleOk() {
         close();
-        _doRename(actionableOps, actionType, embedMode);
+        _doRename(actionableOps, actionType, embedMode, undefined, onConflict);
     }
 
     btnOk.addEventListener('click', handleOk);
@@ -288,6 +291,7 @@ function _showRenamePreviewModal(testResults, operations, actionType, embedMode 
 // Queue key used for localStorage persistence so a page refresh can resume.
 const RENAME_QUEUE_KEY = 'amm_rename_queue';
 const CHUNK_SIZE       = 10;
+const CONFLICT_POLICY_DEFAULT = 'suffix';   // the server's default too (RenameRequest.on_conflict)
 const LARGE_BATCH      = 20;
 const OPERATION_ID_BYTES = 16;
 // R2: remember the active embed job so a page refresh can re-attach to its
@@ -349,12 +353,18 @@ function _forgetEmbedJob(jobId) {
  * @param {Array}  remaining  - operations not yet attempted
  * @param {string} actionType - 'move'|'copy'|'hardlink'
  */
-function _saveRenameQueue(remaining, actionType, embedMode = 'embed', batchId = null) {
+function _saveRenameQueue(remaining, actionType, embedMode = 'embed', batchId = null, onConflict = null) {
     if (remaining.length === 0) {
         localStorage.removeItem(RENAME_QUEUE_KEY);
     } else {
-        localStorage.setItem(RENAME_QUEUE_KEY, JSON.stringify({ operations: remaining, actionType, embedMode, batchId }));
+        localStorage.setItem(RENAME_QUEUE_KEY,
+            JSON.stringify({ operations: remaining, actionType, embedMode, batchId, onConflict }));
     }
+}
+
+/** The toolbar's collision policy, read once when a batch starts. */
+function _conflictPolicy() {
+    return document.getElementById('conflict-policy')?.value || CONFLICT_POLICY_DEFAULT;
 }
 
 /** Return a saved resume queue, or null. */
@@ -390,11 +400,12 @@ async function _postRename(body) {
  * Send a single chunk to /api/rename and return the parsed response data.
  * Throws on HTTP errors so the caller can decide whether to continue.
  */
-async function _sendChunk(chunk, actionType, embedMode = 'embed', embedJobId = null, operationId = null) {
+async function _sendChunk(chunk, actionType, embedMode = 'embed', embedJobId = null, operationId = null,
+                          onConflict = _conflictPolicy()) {
     const res = await _postRename({
             operation_id: operationId,
             operations: chunk, action: actionType, embed_mode: embedMode,
-            on_conflict: document.getElementById('conflict-policy')?.value || 'suffix',
+            on_conflict: onConflict,
             // Chunk 2+ reports into chunk 1's embed job so the progress banner
             // counts the WHOLE batch, not just the last chunk (the "0 of 5" bug).
             embed_job_id: embedJobId,
@@ -414,7 +425,8 @@ async function _sendChunk(chunk, actionType, embedMode = 'embed', embedJobId = n
  *
  * For test-mode and small batches the original single-request path is used.
  */
-async function _doRename(operations, actionType, embedMode = 'embed', batchId = _newOperationId()) {
+async function _doRename(operations, actionType, embedMode = 'embed', batchId = _newOperationId(),
+                         onConflict = _conflictPolicy()) {
     btnRename.disabled = true;
     _eqReset();   // a new batch gets a fresh queue panel + auto-collapse policy
 
@@ -424,7 +436,7 @@ async function _doRename(operations, actionType, embedMode = 'embed', batchId = 
         progressFill.style.width = '70%';
         try {
             const data = await _sendChunk(operations, actionType, embedMode, null,
-                                          actionType === 'test' ? null : batchId);
+                                          actionType === 'test' ? null : batchId, onConflict);
             const successful = data.results.filter(r => r.success).length;
             progressFill.style.width = '100%';
             showStatus(t(actionType === 'test' ? 'status.preview_result' : 'status.renamed_result', { success: successful, total: operations.length }), 'success');
@@ -445,7 +457,7 @@ async function _doRename(operations, actionType, embedMode = 'embed', batchId = 
 
     // ── Large batch: chunked processing with per-chunk progress ───────────────
     // Persist full queue so a refresh can resume from where we left off.
-    _saveRenameQueue(operations, actionType, embedMode, batchId);
+    _saveRenameQueue(operations, actionType, embedMode, batchId, onConflict);
 
     const total         = operations.length;
     const chunks        = [];
@@ -464,7 +476,7 @@ async function _doRename(operations, actionType, embedMode = 'embed', batchId = 
             // Named by how many files remain, which a resumed queue reproduces
             // exactly, so resending a chunk after a reload is still the same request.
             const data = await _sendChunk(chunk, actionType, embedMode, embedJobId,
-                                          `${batchId}-${total - processed}`);
+                                          `${batchId}-${total - processed}`, onConflict);
             allResults = allResults.concat(data.results);
             if (data.embed_job_id && data.embed_job_id !== embedJobId) {
                 embedJobId = data.embed_job_id;
@@ -486,7 +498,7 @@ async function _doRename(operations, actionType, embedMode = 'embed', batchId = 
 
             // Prune the persisted queue after each successful chunk
             const remaining = operations.slice(processed + chunk.length);
-            _saveRenameQueue(remaining, actionType, embedMode, batchId);
+            _saveRenameQueue(remaining, actionType, embedMode, batchId, onConflict);
 
         } catch (err) {
             // Chunk network/server error: mark every file in this chunk as failed

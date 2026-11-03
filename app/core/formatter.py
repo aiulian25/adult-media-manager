@@ -225,6 +225,14 @@ def sanitize_filename(name: str) -> str:
     return name
 
 
+UNUSABLE_NAME_MESSAGE = ("The naming template leaves this file without a name: once unusable characters "
+                         "are removed, its file-name part has no letter or digit. Nothing was changed.")
+
+
+class UnusableName(ValueError):
+    """The template gives this file no usable name."""
+
+
 def build_new_path(
     original_path: Path,
     template: str,
@@ -247,23 +255,29 @@ def build_new_path(
 
     Returns:
         New file path
+
+    Raises:
+        UnusableName: the file-name part is empty after sanitizing.
     """
     # Apply template
     new_name = apply_template(template, bindings)
 
-    # Sanitize each path component
-    parts = new_name.split("/")
-    parts = [sanitize_filename(p) for p in parts if p]
+    # Sanitize each path component first, then drop the empty ones: a folder
+    # whose variables were all blank is skipped. The file name itself must
+    # survive sanitizing with at least one letter or digit, in any script —
+    # "***", an empty {title} or a bare " - " between blank variables leaves
+    # nothing to name the file. It is refused rather than becoming ".mp4", "-"
+    # or a made-up name that would differ between the preview and the rename.
+    # The template's own file-name part is judged, not the last piece of the
+    # output: apply_template trims a dangling "/", so "{site}/{scene}" with no
+    # scene would otherwise name the file after its site.
+    file_part = sanitize_filename(apply_template(template.rsplit("/", 1)[-1], bindings))
+    if not any(character.isalnum() for character in file_part):
+        raise UnusableName(UNUSABLE_NAME_MESSAGE)
+    parts = [part for part in map(sanitize_filename, new_name.split("/")) if part]
 
     # Add file extension from original
     extension = original_path.suffix
-
-    # Guard: if all template parts resolved to empty (every binding was blank),
-    # fall back to a deterministic name so files never collide with each other
-    # or with their source path.
-    if not parts:
-        import uuid as _uuid
-        parts = [f"unmatched_{_uuid.uuid4().hex[:8]}"]
 
     # Byte-budget every component (F9). The final one reserves room for the
     # extension plus 8 bytes for a collision suffix (" (NN)", F1) so appending

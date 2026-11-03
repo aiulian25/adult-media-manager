@@ -62,6 +62,7 @@ function page() {
         displayMatches: () => { displayed++; },
         escapeHtml: s => s, enableChipReorder() {}, arrayMove: (a, f, t) => { const c = [...a]; c.splice(t, 0, c.splice(f, 1)[0]); return c; },
         _getEmbedMode: () => 'nfo_only', _newOperationId: () => `op${requests.length}`,
+        _conflictPolicy: () => 'suffix', _performerLimit: () => 3,
         _pollEmbedStatus() {},
         template: { value: '{title}' }, flatRename: { checked: false },
         manualEditModal: byId('manual-edit-modal'),

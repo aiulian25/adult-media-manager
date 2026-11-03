@@ -50,7 +50,7 @@ function page(confirm = { ok: true }) {
         arrayMove: (a, f, t) => { const c = [...a]; c.splice(t, 0, c.splice(f, 1)[0]); return c; },
         template: { value: '{performers}' }, flatRename: { checked: false },
         previewFileData: o => o, _performerLimit: () => null,
-        _paintOutputName() {}, _refreshOrderNote() {},
+        _paintOutputName() {}, _refreshOrderNote() {}, _namePreviewGeneration: 0,
         setTimeout: () => 0, clearTimeout() {},
         fetch: (url, options) => {
             if (url === '/api/confirm-match') {

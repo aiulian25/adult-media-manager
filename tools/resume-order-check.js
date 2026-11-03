@@ -87,6 +87,7 @@ function run({ jobActive, queue }) {
         _loadRenameQueue: () => queue,
         _saveRenameQueue: (ops, action) => { state.savedQueue = { ops, action }; },
         _doRename: (ops, action, mode) => { state.renamed = { ops, action, mode }; },
+        _conflictPolicy: () => 'suffix',
         _embedJobActive: () => jobActive,
         _embedPollJobId: jobActive ? 'job' : null,
         _discoverEmbedJobs: async () => {},

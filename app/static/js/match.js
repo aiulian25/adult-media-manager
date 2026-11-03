@@ -836,6 +836,7 @@ function _confirmOnServer(r, scene, shown, onConfirmed = () => displayMatches(fa
 // results are cached on the row (r._preview_name) so re-renders paint
 // instantly and the fetch only fills what changed.
 let _npTimer = null;
+let _namePreviewGeneration = 0;   // only the newest request may paint the cards (F18)
 
 function _refreshNamePreviews() {
     clearTimeout(_npTimer);
@@ -843,8 +844,9 @@ function _refreshNamePreviews() {
 }
 
 async function _fetchNamePreviews() {
+    const generation = ++_namePreviewGeneration;
     const rows = matchedResults
-        .map((r, i) => ({ r, i, scene: JSON.stringify(r && r.match) }))
+        .map(r => ({ r, scene: JSON.stringify(r && r.match) }))
         .filter(({ r }) => r && r.match && r.original && r.original.path);
     if (!rows.length) return;
     try {
@@ -864,13 +866,18 @@ async function _fetchNamePreviews() {
         });
         if (!resp.ok) return;
         const { names, same } = await resp.json();
-        rows.forEach(({ r, i, scene }, k) => {
+        // A newer request (another template, limit or row set) has been sent since.
+        if (generation !== _namePreviewGeneration) return;
+        rows.forEach(({ r, scene }, k) => {
             // A name computed for a scene the row no longer shows is not its name.
             if (JSON.stringify(r.match) !== scene) return;
             r._preview_name = names[k] || null;
             r._preview_same = Array.isArray(same) ? same[k] : null;
-            _paintOutputName(i, r._preview_name);
-            _refreshOrderNote(i);
+            // Painted where the row is now: removing a file renumbers the rows after it.
+            const index = matchedResults.indexOf(r);
+            if (index === -1) return;
+            _paintOutputName(index, r._preview_name);
+            _refreshOrderNote(index);
         });
     } catch (_) { /* preview is best-effort — cards simply keep the last name */ }
 }
