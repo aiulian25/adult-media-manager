@@ -78,6 +78,18 @@ Clean, flat interface with a live naming-template preview and three built-in the
 
 ---
 
+## What's New in v1.13.1
+
+- **`.ts` videos work again.** The FFmpeg bundled since v1.12.15 (7.0.2) crashed reading MPEG-TS files, so `.ts` videos couldn't be probed, fingerprinted or remuxed in Docker or the desktop apps. Every build now ships FFmpeg 8.1.3 (BtbN's GPL build, pinned by checksum), and the same binary runs on all four targets as before.
+- **Desktop packages now need glibc 2.28 or newer** — Debian 10, Ubuntu 18.10, Fedora 29, RHEL 8 or later. The new FFmpeg uses the system's C library, where the old one carried its own.
+- **The rename preview is now exactly what runs.** A batch keeps the conflict policy (Auto-number, Skip existing, Fail) it was previewed with in every chunk, even if you change the toolbar while the preview is open, and a resumed batch keeps the one it started with. Before, the preview always assumed Auto-number, and later chunks used whatever the toolbar said at the time.
+- **"Fail" shows up in the preview.** A target that already exists is reported there, instead of the preview saying the file would move and the rename then refusing it.
+- **Max performers applies everywhere.** The toolbar's example name and a manual save's rename now use it, like the match cards and the batch rename already did.
+- **No more made-up file names.** A template whose file-name part comes out empty — `***`, `{site}/{scene}` without a scene title, `{performers} - {scene}` with nothing to fill it — used to give the file a random `unmatched_…` name (a different one in the preview and the rename) or a hidden `.mp4`. Now the file is left where it is and the row says why. A manual save still saves the metadata. Files named that way by earlier versions are not touched.
+- **A slow preview never overwrites a newer one.** Typing a template quickly could leave the toolbar example or the match cards showing the name for what you had typed before.
+
+---
+
 ## What's New in v1.13.0
 
 **Before you upgrade (Docker):**
@@ -108,20 +120,6 @@ Clean, flat interface with a live naming-template preview and three built-in the
 - Poster downloads refuse local-network addresses. The desktop updater installs only an update whose SHA-256 matches the release.
 - Dialogs and the folder picker work fully from the keyboard, and the editor and error messages follow your language.
 - Each build records the exact tool versions it ships (`/api/tools`). The documented Docker, backup and restore examples are now tested.
-
----
-
-## What's New in v1.12.16
-
-- **The progress bar stopped lying about being finished.** Embedding a file is five separate steps, but only the first one — the FFmpeg remux — reports a number. The bar was left at whatever that step last said, so for the whole rest of the file it sat at a full 100% next to a spinning spinner, which reads as "stuck". The three steps it was covering are not quick: the fingerprint re-hash re-reads the entire file, the poster fetch waits up to ten seconds on a CDN, and the NFO write follows. The bar now disappears when the measurement does.
-- **The queue says which step each file is actually in.** Rows now read `muxing 47%`, `copying`, `re-hashing`, `fetching poster` or `writing NFO` instead of one undifferentiated spinner. Nothing is guessed: each label is written by the part of the app doing that work, and a file whose step is unknown still shows a bare spinner rather than an invented label.
-- **"Waiting for space" is finally visible.** When the staging directory is full, a file queues for room — for up to ten minutes — and that wait was indistinguishable from active work. It now says so, in amber, with the elapsed hold. If you have ever watched a batch appear to freeze on a large file, this is what it was doing.
-- **A refresh mid-batch no longer loses the job.** Batches over 20 files are submitted in chunks by the browser, and the embed job's id was only saved after the *last* chunk. Reloading at chunk 3 of 20 left the server embedding away with nothing able to find it: no banner, no queue panel. The id is now recorded the moment the server creates the job.
-- **A second job can no longer switch off the first one's progress.** Saving a manual edit while a batch was running started a second status poller against the same single banner, title and progress panel. Whichever job finished first tore all of it down — dismissing the batch's banner and deleting the handle that pointed at it, while it was still writing files. One job owns the progress display at a time now, and only that job may clear it.
-- **Resume no longer offers to run a rename on top of a running one.** After an interrupted batch the app offers to resume the queue, and that offer was built *before* the app re-attached to any job still in progress — so returning mid-batch produced a prominent button that re-submitted every queued file over work already underway. The offer now waits for the running job, says so, and re-enables itself the moment that job ends.
-- **New:** `GET /api/jobs/active` lists running and just-finished jobs, so the app can find work it has no local record of.
-
----
 
 See the [releases page](https://github.com/aiulian25/adult-media-manager/releases) for full notes on every version.
 
@@ -207,10 +205,10 @@ No Docker required. Ships a self-contained Python 3.12 runtime — no system Pyt
 
 ### AppImage (recommended — no root required)
 
-1. Download `Adult.Media.Manager-1.13.0.AppImage`
+1. Download `Adult.Media.Manager-1.13.1.AppImage`
 2. Make it executable:
    ```bash
-   chmod +x Adult.Media.Manager-1.13.0.AppImage
+   chmod +x Adult.Media.Manager-1.13.1.AppImage
    ```
 3. Double-click it (or run it from the terminal)
 
@@ -226,7 +224,7 @@ From that point, launch it from your application menu. The original downloaded f
 ### .deb Package (Debian / Ubuntu / Mint)
 
 ```bash
-sudo apt install ./adult-media-manager_1.13.0_amd64.deb
+sudo apt install ./adult-media-manager_1.13.1_amd64.deb
 ```
 
 Launch **Adult Media Manager** from your application menu, or:
@@ -240,7 +238,7 @@ Launch **Adult Media Manager** from your application menu, or:
 Requires [RPM Fusion](https://rpmfusion.org/) enabled for the `ffmpeg` / `mkvtoolnix` media tools (used as fallback — the package also ships its own bundled copies):
 
 ```bash
-sudo dnf install ./adult-media-manager-1.13.0.x86_64.rpm
+sudo dnf install ./adult-media-manager-1.13.1.x86_64.rpm
 ```
 
 Remove with `sudo dnf remove adult-media-manager`.
