@@ -44,5 +44,9 @@ jobs:
           curl -fL --retry 3 -o "$tarball" https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz \
             || curl -fL --retry 3 -o "$tarball" https://johnvansickle.com/ffmpeg/old-releases/ffmpeg-7.0.2-amd64-static.tar.xz
           echo "abda8d77ce8309141f83ab8edf0596834087c52467f6badf376a6a2a4c87cf67  $tarball" | sha256sum -c -
+      # The documented Docker examples run against the image the test names.
+      - name: Pull the image the Docker examples test uses (x64)
+        if: runner.arch == 'X64'
+        run: docker pull "$(sed -n 's/^IMAGE = "\(.*\)"$/\1/p' tests/test_documented_config.py)"
       - name: Run the regression gate
         run: python tests/run_checks.py ${{ matrix.gate_arguments }}

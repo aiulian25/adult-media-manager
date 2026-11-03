@@ -50,6 +50,8 @@ NETWORK_GUARDS = {
 BROWSER_GUARD_MARKER = "require('puppeteer"
 CHROME_NAMES = ("google-chrome", "chromium", "chromium-browser")
 UNIT_SKIP_PATTERN = re.compile(r"skipped=(\d+)")
+# unittest -v: "test_name (module.Class.test_name) ... skipped 'reason'"
+SKIPPED_TEST_PATTERN = re.compile(r"^(\w+) \(([\w.]+)\) \.\.\. skipped '(.*)'$", re.MULTILINE)
 
 
 @dataclass
@@ -148,12 +150,13 @@ def check_locale_files() -> Result:
 
 def check_unit_tests() -> Result:
     name = "unit tests"
-    completed = run([python_interpreter(), "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py"])
+    completed = run([python_interpreter(), "-m", "unittest", "discover", "-v", "-s", "tests", "-p", "test_*.py"])
     if completed.returncode != 0:
         return Result(name, FAIL, tail(completed.stdout))
     skipped = UNIT_SKIP_PATTERN.search(completed.stdout)
     if skipped:
-        return Result(name, SKIP, f"{skipped.group(1)} tests skipped; install ffmpeg, mkvtoolnix and atomicparsley")
+        which = [f"{location}: {reason}" for _, location, reason in SKIPPED_TEST_PATTERN.findall(completed.stdout)]
+        return Result(name, SKIP, "\n".join([f"{skipped.group(1)} tests skipped:", *which]))
     return Result(name, PASS)
 
 
