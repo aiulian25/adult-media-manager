@@ -1,0 +1,37 @@
+name: Release smoke
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+    branches: [main]
+    paths:
+      - Dockerfile
+      - docker-entrypoint.sh
+      - requirements.lock
+      - tests/docker/**
+      - .github/workflows/release-smoke.yml
+  pull_request:
+    paths:
+      - Dockerfile
+      - docker-entrypoint.sh
+      - requirements.lock
+      - tests/docker/**
+      - .github/workflows/release-smoke.yml
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build the image
+        run: docker build -t amm-smoke .
+      - name: Run the container identity tests
+        run: IMAGE=amm-smoke USE_REPO_ENTRYPOINT=0 tests/docker/test_identity.sh
