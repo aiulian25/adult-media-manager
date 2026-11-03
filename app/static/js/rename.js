@@ -196,7 +196,7 @@ function _showRenamePreviewModal(testResults, operations, actionType, embedMode 
     if (truncated.length)  addCallout('✂️', t('rename.preview_truncated',  { n: truncated.length  }), truncated);
     const createsLinks = actionType === 'hardlink' || actionType === 'symlink';
     if (embedMode === 'embed' || embedMode === 'remux_only') addCallout('🛡️', t('rename.preview_remux_policy'), []);
-    if (createsLinks && embedMode !== 'nfo_only') addCallout('🔗', t('rename.preview_link_policy'), []);
+    if (createsLinks && !_SIDECAR_ONLY_MODES.includes(embedMode)) addCallout('🔗', t('rename.preview_link_policy'), []);
     if (sharedDir) {
         const line = el('div', 'pm-base');
         line.append(document.createTextNode(t('preview_modal.folder_label') + ' '));

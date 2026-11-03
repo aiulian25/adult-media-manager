@@ -94,6 +94,7 @@ from app.core.embedder import (
     validate_embed_mode, ffmpeg_metadata_args, build_mkv_tags_xml, plan_embed,
     remux_stream_arguments, streams_not_kept, summarize_streams,
     CONTAINER_ONLY_MODES, FFMPEG_OUT_SUFFIX, container_write_problem,
+    writes_container, writes_nfo, writes_poster,
 )
 from app.api.tpdb import TPDBClient
 from app.api.stashdb import (
@@ -1313,9 +1314,10 @@ class MatchRequest(BaseModel):
 #                (mkvpropedit for Matroska, AtomicParsley for MP4/M4V/MOV);
 #                every other container, or a missing/failed in-place tool, falls
 #                back to the FFmpeg remux, so the outcome always matches "embed".
-#   "nfo_only" – write only the NFO sidecar; skip embedding entirely.
+#   "nfo_only" – write only the sidecars (.nfo + poster); skip embedding entirely.
 #                Jellyfin/Plex read the sidecar, so metadata still shows, but we
 #                avoid the heavy read+local-write+NAS-copy-back per file.
+#   "nfo_without_poster" / "poster_only" – just one of those two sidecars.
 # (EMBED_MODES / validate_embed_mode now live in app/core/embedder.py.)
 _validate_embed_mode = validate_embed_mode
 
@@ -1444,7 +1446,7 @@ class ManualMetadataRequest(BaseModel):
     tags: list[str] = []
     quality: Optional[str] = None
     thumbnail_index: Optional[int] = None  # Which generated thumbnail to use
-    embed_mode: str = "embed"             # embed | smart | nfo_only (embedder.EMBED_MODES)
+    embed_mode: str = "embed"             # one of embedder.EMBED_MODES
     # Synopsis + provider identity (F7) — set by the Fetch buttons; absent for
     # hand-typed entries, which then keep id="manual" (no <uniqueid> in the NFO).
     description: Optional[str] = None
@@ -3864,6 +3866,9 @@ _POSTER_TIMEOUT_S = 10.0
 _ARTWORK_ALLOWED_HOSTS = frozenset(
     host.strip().lower() for host in os.getenv("AMM_ARTWORK_ALLOWED_HOSTS", "").split(",") if host.strip())
 _POSTER_SKIPPED_MESSAGE = "The poster was not downloaded: {reason}"
+_POSTER_NOT_SAVED_MESSAGE = "The poster could not be saved: {reason}"
+_POSTER_FETCH_OFF_MESSAGE = "No poster: poster downloads are turned off (AMM_FETCH_POSTERS=0)"
+_POSTER_NO_URL_MESSAGE = "No poster: the matched scene has none"
 _poster_sem: Optional[asyncio.Semaphore] = None
 
 
@@ -3935,13 +3940,32 @@ async def _fetch_poster(url: str, dest: Path) -> Optional[str]:
     return None
 
 
-async def _download_poster(url: str, dest: Path) -> bool:
-    """Whether the poster was written; the batch path only needs that."""
+async def _download_poster(url: str, dest: Path) -> Optional[str]:
+    """Like ``_fetch_poster``, with a failed write as a reason too."""
     try:
-        return await _fetch_poster(url, dest) is None
+        return await _fetch_poster(url, dest)
     except (OSError, ForeignSidecarLink) as error:
         print(f"WARNING: poster write failed for {dest.name}: {error}")
-        return False
+        return _POSTER_NOT_SAVED_MESSAGE.format(reason=error)
+
+
+async def _fetch_scene_poster(video: Path, meta: dict, *, required: bool, entry=None) -> Optional[str]:
+    """Fetch the scene's poster to <stem>-poster.jpg and record it in ``meta``.
+
+    Returns why there is no poster, or None. A scene without a poster, or poster
+    downloads turned off, only counts when the poster is what was ``required``.
+    """
+    if not _FETCH_POSTERS:
+        return _POSTER_FETCH_OFF_MESSAGE if required else None
+    if not meta.get("poster_url"):
+        return _POSTER_NO_URL_MESSAGE if required else None
+    if entry is not None:
+        _set_file_stage(entry, _STAGE_POSTER)
+    poster_dest = video.with_name(video.stem + "-poster.jpg")
+    note = await _download_poster(meta["poster_url"], poster_dest)
+    if note is None:
+        meta["poster_path"] = poster_dest.name
+    return note
 
 
 async def _refresh_fingerprint_after_embed(
@@ -4099,11 +4123,12 @@ async def _run_embed_phase(job_id: str, tasks: list, embed_mode: str = "embed",
     embed_mode (see embedder.EMBED_MODES):
       "embed"      – remux tags into the container via FFmpeg, then write NFO.
       "smart"      – fast in-place tag edit (remux fallback), then write NFO.
-      "nfo_only"   – write only the NFO sidecar (no container write).
+      "nfo_only"   – write only the sidecars, NFO + poster (no container write).
+      "nfo_without_poster" / "poster_only" – just one of those sidecars.
       "embed_only" – container tags only (fast in-place), NO NFO sidecar.
 
-    Two independent axes: a CONTAINER write (any mode except nfo_only) and a
-    SIDECAR write (any mode except embed_only). FFmpeg/in-place work is serialised
+    Independent axes: a CONTAINER write, an NFO and a poster, each decided by
+    embedder.writes_container / writes_nfo / writes_poster. FFmpeg/in-place work is serialised
     through _EMBED_SEM so NAS bandwidth isn't saturated. Updates _embed_jobs[job_id]
     as work completes so the client can poll progress.
     """
@@ -4136,9 +4161,7 @@ async def _run_embed_phase(job_id: str, tasks: list, embed_mode: str = "embed",
     job.setdefault("files", []).extend(entries)
 
     embed_gate = _get_embed_gate()
-    nfo_only   = embed_mode == "nfo_only"     # sidecar, no container
-    # Container-only modes (no sidecar): in-place strategy or pure remux.
-    embed_only = embed_mode in ("embed_only", "remux_only")
+    poster_only = embed_mode == "poster_only"
 
     rewrites: list[tuple] = []
 
@@ -4160,9 +4183,9 @@ async def _run_embed_phase(job_id: str, tasks: list, embed_mode: str = "embed",
         # below is now unconditional, so a crash costs ONE file's outcome,
         # never the whole batch's completion.
         try:
-            # Container write for embed/smart/embed_only (skipped for nfo_only). The
-            # concurrency cap matters for the FFmpeg remux; nfo_only skips it entirely.
-            if not nfo_only:
+            # The concurrency cap matters for the FFmpeg remux; sidecar-only
+            # modes skip it entirely.
+            if writes_container(embed_mode):
                 async with embed_gate:
                     if entry is not None:
                         entry["status"] = "embedding"
@@ -4213,17 +4236,19 @@ async def _run_embed_phase(job_id: str, tasks: list, embed_mode: str = "embed",
                             cat.get("oshash") if cat else None,
                             delete_old=bool(cat and cat.get("action") == "move"),
                         )
+            if entry is not None and entry["status"] != "embedding":
+                entry["status"] = "embedding"   # sidecar-only modes: mark active here
+            if writes_poster(embed_mode):
+                meta = dict(meta)
+                poster_note = await _fetch_scene_poster(result.new_path, meta,
+                                                        required=poster_only, entry=entry)
+                # The poster was the whole job, so without one nothing was written.
+                embed_failed = embed_failed or (poster_only and poster_note is not None)
+                warning = warning or poster_note
+                if poster_note and entry is not None and entry.get("detail") is None:
+                    entry["detail"] = poster_note
             nfo_written = False
-            if not embed_only:  # write the sidecar for nfo_only/smart/embed
-                if entry is not None and entry["status"] != "embedding":
-                    entry["status"] = "embedding"   # nfo_only path: mark active here
-                # Poster (F3): only meaningful alongside the NFO that references it.
-                if _FETCH_POSTERS and meta.get("poster_url"):
-                    if entry is not None:
-                        _set_file_stage(entry, _STAGE_POSTER)
-                    poster_dest = result.new_path.with_name(result.new_path.stem + "-poster.jpg")
-                    if await _download_poster(meta["poster_url"], poster_dest):
-                        meta = {**meta, "poster_path": poster_dest.name}
+            if writes_nfo(embed_mode):
                 if entry is not None:
                     _set_file_stage(entry, _STAGE_NFO)
                 try:
@@ -4237,9 +4262,9 @@ async def _run_embed_phase(job_id: str, tasks: list, embed_mode: str = "embed",
                     if entry is not None and entry.get("detail") is None:
                         entry["detail"] = f"NFO: {str(nfo_err)[:200]}"
             # Catalog (R1): "organised" is the NFO-on-disk signal (the scan self-heals
-            # against it), so only mark it once the NFO is actually written. embed_only
-            # writes container tags but no NFO, so it is intentionally NOT tracked as
-            # organised — a re-scan would clear the flag anyway (no sidecar on disk).
+            # against it), so only mark it once the NFO is actually written. Modes
+            # without an NFO are intentionally NOT tracked as organised — a re-scan
+            # would clear the flag anyway (no sidecar on disk).
             if cat and nfo_written:
                 try:
                     # F1: sqlite write — off the loop. A local closure keeps the
@@ -4249,7 +4274,7 @@ async def _run_embed_phase(job_id: str, tasks: list, embed_mode: str = "embed",
                         catalog.mark_organized(
                             str(result.new_path),
                             # Post-embed hash when the container was rewritten (F6);
-                            # the pre-embed one otherwise (nfo_only — bytes untouched).
+                            # the pre-embed one otherwise (sidecar-only — bytes untouched).
                             oshash=new_oshash or cat.get("oshash"),
                             scene_id=cat.get("scene_id"),
                             source=cat.get("source"),
@@ -7250,7 +7275,7 @@ async def _embed_for_mode(file_path: Path, metadata: dict, embed_mode: str,
                           progress_cb=None, stage_cb=None,
                           known_linked: bool = False) -> tuple[bool, str]:
     """
-    Write embedded metadata according to embed_mode (never called for nfo_only).
+    Write embedded metadata according to embed_mode (never called for a sidecar-only mode).
 
     Delegates the per-container decision to the pure planner
     (embedder.plan_embed), then runs the resulting strategy chain in order until
@@ -7275,8 +7300,8 @@ async def _embed_for_mode(file_path: Path, metadata: dict, embed_mode: str,
         is_linked=is_linked,
     )
     if not plan:
-        # nfo_only asked for no container write, so there is nothing to explain.
-        return True, ("" if embed_mode == "nfo_only" else LINKED_FILE_NOTE)
+        # A sidecar-only mode asked for no container write, so there is nothing to explain.
+        return True, ("" if not writes_container(embed_mode) else LINKED_FILE_NOTE)
 
     # The remux is the universal fallback only for containers it can really write.
     unsupported = await asyncio.to_thread(_container_write_problem, file_path)
@@ -7378,14 +7403,14 @@ def _patch_plan_file(item: PatchItem, fields: list[str], mode: str) -> dict:
     locked = {field: value for field, value in _locked_values(path).items() if field in fields}
     proposed.update(locked)
     targets = {}
-    if mode not in CONTAINER_ONLY_MODES:
+    if writes_nfo(mode):
         nfo_path = path.with_suffix(".nfo")
         parsed = _parse_nfo(nfo_path) if nfo_path.exists() else {}
         before = {field: (parsed or {}).get(field) for field in metadata_patch.PATCH_FIELDS}
         after, changes = metadata_patch.patched(before, proposed, fields)
         targets["nfo"] = {"exists": nfo_path.exists(), "unreadable": parsed is None,
                           "before": before, "after": after, "changes": changes}
-    if mode != "nfo_only":
+    if writes_container(mode):
         before = _read_container_tags(path)
         after, changes = metadata_patch.patched(before, proposed, fields)
         problem = _container_write_problem(path)
@@ -7864,7 +7889,7 @@ async def _save_manual_claimed(req: ManualMetadataRequest, operation_id: str, it
     Heavy path (background): for embed_mode "embed"/"smart" the in-container
     FFmpeg remux is dispatched as a BackgroundTask and tracked in _embed_jobs,
     exactly like Phase 2 of /api/rename.  The client polls
-    /api/embed-status/{job_id}.  "nfo_only" skips embedding entirely (no job).
+    /api/embed-status/{job_id}.  Sidecar-only modes skip embedding entirely (no job).
     """
     file_path = Path(req.file_path)
 
@@ -7979,9 +8004,8 @@ async def _save_manual_claimed(req: ManualMetadataRequest, operation_id: str, it
         "fanart_url":   req.fanart_url or "",
     }
 
-    # Container-only modes ("embed_only", "remux_only") write tags but NO
-    # sidecar (.nfo / -poster.jpg), so the whole sidecar path below is gated.
-    write_sidecar = req.embed_mode not in ("embed_only", "remux_only")
+    poster_wanted = writes_poster(req.embed_mode)
+    nfo_wanted = writes_nfo(req.embed_mode)
 
     sidecars_before = _read_identities(_embed_written_paths(file_path)[1:])
 
@@ -7989,7 +8013,7 @@ async def _save_manual_claimed(req: ManualMetadataRequest, operation_id: str, it
     # Done BEFORE the NFO write so the NFO can reference the poster. The
     # DATA_DIR/…/selected.jpg copy is AMM's own UI preview (always kept); the
     # <video-stem>-poster.jpg beside the video is a media SIDECAR, so it is only
-    # written when write_sidecar. Purely local (ffmpeg frame) — no network.
+    # written when the mode writes a poster. Purely local (ffmpeg frame) — no network.
     thumbnail_url = None
     if req.thumbnail_index is not None:
         thumbnail_dir = orig_thumb_dir   # generated under the PRE-rename path
@@ -7998,7 +8022,7 @@ async def _save_manual_claimed(req: ManualMetadataRequest, operation_id: str, it
             dest_thumb = thumbnail_dir / "selected.jpg"
             shutil.copy2(source_thumb, dest_thumb)
             thumbnail_url = f"/api/thumbnail/{thumbnail_dir.name}/selected.jpg"
-            if write_sidecar:
+            if poster_wanted:
                 try:
                     poster_dest = file_path.with_name(file_path.stem + "-poster.jpg")
                     _write_sidecar(poster_dest, source_thumb.read_bytes())
@@ -8015,18 +8039,15 @@ async def _save_manual_claimed(req: ManualMetadataRequest, operation_id: str, it
     # reaches public addresses and caps the size as it reads (F29); when it is
     # skipped the response says why.
     poster_note = None
-    if (write_sidecar and _FETCH_POSTERS and req.poster_url
-            and "poster_path" not in metadata):
-        poster_dest = file_path.with_name(file_path.stem + "-poster.jpg")
-        poster_note = await _fetch_poster(req.poster_url, poster_dest)
-        if poster_note is None:
-            metadata["poster_path"] = poster_dest.name
+    if poster_wanted and "poster_path" not in metadata:
+        poster_note = await _fetch_scene_poster(file_path, metadata,
+                                                required=req.embed_mode == "poster_only")
 
     # ── Fast path: NFO sidecar (tiny local XML) ─────────────────────────────
     # This is the durable, player-visible result and must not be gated on the
     # heavy container embed, so it is written synchronously and up front. Skipped
-    # for embed_only (container tags only).
-    if write_sidecar:
+    # for the modes that write no NFO.
+    if nfo_wanted:
         try:
             write_nfo(file_path, metadata)
         except ForeignSidecarLink as refused:
@@ -8045,10 +8066,10 @@ async def _save_manual_claimed(req: ManualMetadataRequest, operation_id: str, it
         pre_oshash = None
 
     # ── Heavy path: in-container embed dispatched to the background ──────────
-    # "nfo_only" relies on the sidecar alone; every other mode writes container
-    # tags off the request path so the UI returns instantly.
+    # Sidecar-only modes stop here; every other mode writes container tags off
+    # the request path so the UI returns instantly.
     embed_job_id = None
-    if req.embed_mode != "nfo_only":
+    if writes_container(req.embed_mode):
         embed_job_id = uuid.uuid4().hex
         _job_create(embed_job_id, 1, kind="manual_embed")
         await asyncio.to_thread(_operations().set_state, [item_id], STATE_EMBEDDING)
@@ -8095,7 +8116,7 @@ async def _save_manual_claimed(req: ManualMetadataRequest, operation_id: str, it
         # Catalog (R1): "organised" is the NFO-on-disk signal, so only mark it when
         # a sidecar was written. The match-cache confirm above (oshash-keyed) is
         # kept for every mode — it's match memory, independent of the NFO.
-        if write_sidecar:
+        if nfo_wanted:
             catalog.mark_organized(
                 str(file_path), oshash=pre_oshash, scene_id=metadata["id"],
                 source=metadata["source"], confidence=100.0, confirmed=True,
@@ -8107,7 +8128,7 @@ async def _save_manual_claimed(req: ManualMetadataRequest, operation_id: str, it
         "success":       True,
         "thumbnail_url":  thumbnail_url,
         "metadata":       metadata,
-        "embed_job_id":   embed_job_id,   # null when nfo_only — nothing to poll
+        "embed_job_id":   embed_job_id,   # null for sidecar-only modes — nothing to poll
         # Template-rename outcome: the (possibly new) on-disk path, whether a
         # rename happened, and an honest note when it was skipped/failed.
         "new_path":      str(file_path),

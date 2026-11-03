@@ -53,12 +53,14 @@
                     <option value="symlink" data-i18n="toolbar.action.symlink">Symlink</option>
                 </select>
                 <select id="embed-mode" class="glass-select"
-                            title="How scene metadata is written. Remux (default): the container is rewritten by ffmpeg with tags embedded AND a matching .nfo sidecar — works for every format, maximum player compatibility. Remux only: same rewrite, no .nfo. Both: fast in-place tag edit (remux fallback) + .nfo. Embedded only: container tags only, no .nfo. Sidecar only: just the .nfo, file untouched. Default comes from Settings and persists across restarts.">
+                            title="How scene metadata is written. Remux (default): the container is rewritten by ffmpeg with tags embedded AND a matching .nfo sidecar — works for every format, maximum player compatibility. Remux only: same rewrite, no .nfo. Both: fast in-place tag edit (remux fallback) + .nfo. Embedded only: container tags only, no .nfo. Sidecars only: the .nfo and the poster, file untouched. NFO only and Poster only write just that one file. Default comes from Settings and persists across restarts.">
                         <option value="embed" data-i18n="toolbar.metadata.remux">Remux — file + .nfo</option>
                         <option value="remux_only" data-i18n="toolbar.metadata.remux_only">Remux only (in file)</option>
                         <option value="smart" data-i18n="toolbar.metadata.both">Both — file + .nfo</option>
                         <option value="embed_only" data-i18n="toolbar.metadata.embedded">Embedded only (in file)</option>
-                        <option value="nfo_only" data-i18n="toolbar.metadata.sidecar">Sidecar only (.nfo)</option>
+                        <option value="nfo_only" data-i18n="toolbar.metadata.sidecars">Sidecars only (.nfo + poster)</option>
+                        <option value="nfo_without_poster" data-i18n="toolbar.metadata.nfo_without_poster">NFO only (no poster)</option>
+                        <option value="poster_only" data-i18n="toolbar.metadata.poster_only">Poster only</option>
                     </select>
                 <select id="conflict-policy" class="glass-select"
                         title="What happens when a target filename already exists (on disk, or claimed by another file in this batch). Auto-number: land at the first free ' (2)'…' (99)' name. Skip: leave the file untouched and mark the row skipped. Fail: report an error (previous behavior).">
@@ -241,7 +243,9 @@
                             <option value="remux_only" data-i18n="toolbar.metadata.remux_only">Remux only (in file)</option>
                             <option value="smart" data-i18n="toolbar.metadata.both">Both — file + .nfo</option>
                             <option value="embed_only" data-i18n="toolbar.metadata.embedded">Embedded only (in file)</option>
-                            <option value="nfo_only" data-i18n="toolbar.metadata.sidecar">Sidecar only (.nfo)</option>
+                            <option value="nfo_only" data-i18n="toolbar.metadata.sidecars">Sidecars only (.nfo + poster)</option>
+                            <option value="nfo_without_poster" data-i18n="toolbar.metadata.nfo_without_poster">NFO only (no poster)</option>
+                            <option value="poster_only" data-i18n="toolbar.metadata.poster_only">Poster only</option>
                         </select>
                     </span>
                 </div>

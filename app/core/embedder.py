@@ -26,7 +26,8 @@ Strategy vocabulary (canonical → what it does):
 
 Public mode names accepted by the API stay backward-compatible:
   "embed" ≡ remux-only (+ NFO), "smart" ≡ in-place-then-remux (+ NFO),
-  "nfo_only" ≡ sidecar only (no container write),
+  "nfo_only" ≡ sidecars only, .nfo + poster (no container write),
+  "nfo_without_poster" ≡ the .nfo alone, "poster_only" ≡ the poster alone,
   "embed_only" ≡ in-place-then-remux container write with NO NFO sidecar.
 
 The container-write PLAN is the only thing decided here; whether an NFO sidecar
@@ -56,6 +57,8 @@ _MOV_FAMILY_SUFFIXES = MP4_LIKE_EXTS | {".3gp", ".3g2"}
 
 # Modes that write no NFO, so a container that can't be written leaves nothing.
 CONTAINER_ONLY_MODES = frozenset({"embed_only", "remux_only"})
+# Modes that leave the video's bytes alone and write only files beside it.
+SIDECAR_ONLY_MODES = frozenset({"nfo_only", "nfo_without_poster", "poster_only"})
 
 # Extensions whose files are rewritten under another extension's writer. Each is
 # the same container family; nothing here converts one format into another.
@@ -119,12 +122,26 @@ def container_write_problem(extension: str, format_name: Optional[str]) -> Optio
     return None
 
 # Public embed modes (the API/UI contract). Kept stable for backward compat.
-#   nfo_only    → sidecar only (no container write)
-#   embed_only  → container tags only, NO sidecar
-#   smart/embed → both (container tags + sidecar)
+#   nfo_only           → .nfo + poster (no container write)
+#   nfo_without_poster → .nfo alone
+#   poster_only        → poster alone
+#   embed_only         → container tags only, NO sidecar
+#   smart/embed        → both (container tags + sidecar)
 EMBED_MODES: frozenset[str] = frozenset(
-    {"embed", "smart", "nfo_only", "embed_only", "remux_only"}
+    {"embed", "smart", "nfo_only", "nfo_without_poster", "poster_only", "embed_only", "remux_only"}
 )
+
+
+def writes_container(mode: str) -> bool:
+    return mode not in SIDECAR_ONLY_MODES
+
+
+def writes_nfo(mode: str) -> bool:
+    return mode not in CONTAINER_ONLY_MODES and mode != "poster_only"
+
+
+def writes_poster(mode: str) -> bool:
+    return mode not in CONTAINER_ONLY_MODES and mode != "nfo_without_poster"
 
 
 # Why a container write was skipped, shown on the file's queue row.
@@ -401,8 +418,7 @@ def plan_embed(
 
     Args:
         ext: lowercased file extension (e.g. ".mkv").
-        mode: public mode — "nfo_only" | "embed" | "smart" | "embed_only" |
-              "remux_only" (aliases: "remux" ≡ embed, "inplace" ≡ smart).
+        mode: public mode — one of EMBED_MODES (aliases: "remux" ≡ embed, "inplace" ≡ smart).
               "embed_only" shares "smart"'s in-place container plan and
               "remux_only" shares "embed"'s remux plan — each pair differs only
               by whether the app also writes a sidecar, which is decided
@@ -423,7 +439,7 @@ def plan_embed(
     """
     ext = (ext or "").lower()
 
-    if mode == "nfo_only" or is_linked:
+    if not writes_container(mode) or is_linked:
         return []
     if clear_metadata:
         return ["remux"]

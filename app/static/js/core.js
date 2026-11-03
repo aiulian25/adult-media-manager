@@ -237,8 +237,10 @@ const embedModeSel = document.getElementById('embed-mode');
 
 // Metadata write modes exposed in the UI: 'embed' (Remux + .nfo, default),
 // 'remux_only' (Remux, no .nfo), 'smart' (Both — in-place + .nfo),
-// 'embed_only' (Embedded only), 'nfo_only' (Sidecar only).
-const _UI_EMBED_MODES = ['embed', 'remux_only', 'smart', 'embed_only', 'nfo_only'];
+// 'embed_only' (Embedded only), and three that leave the video untouched:
+// 'nfo_only' (.nfo + poster), 'nfo_without_poster' and 'poster_only'.
+const _UI_EMBED_MODES = ['embed', 'remux_only', 'smart', 'embed_only', 'nfo_only', 'nfo_without_poster', 'poster_only'];
+const _SIDECAR_ONLY_MODES = ['nfo_only', 'nfo_without_poster', 'poster_only'];
 
 /** Currently-selected metadata write mode; defaults to 'embed' (Remux + .nfo). */
 function _getEmbedMode() {

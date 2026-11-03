@@ -304,7 +304,8 @@ class PosterTest(unittest.TestCase):
     def test_existing_artwork_is_untouched_when_a_fetch_is_refused(self):
         poster = self.root / "scene-poster.jpg"
         poster.write_bytes(b"the user's own art")
-        self.assertFalse(asyncio.run(main._download_poster("http://127.0.0.1:9/p.png", poster)))
+        self.assertIn("local or private network",
+                      asyncio.run(main._download_poster("http://127.0.0.1:9/p.png", poster)))
         self.assertEqual(poster.read_bytes(), b"the user's own art")
 
     def test_a_manual_save_says_why_the_poster_was_skipped(self):

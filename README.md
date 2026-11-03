@@ -61,7 +61,7 @@ Clean, flat interface with a live naming-template preview and three built-in the
 | Output name on every card | Each matched card shows the final file name your active template/preset would produce — labeled **Output**, updating live as you change the template, presets, flat mode or performer order — so you see exactly what Rename will do before clicking it |
 | Confidence bands & review queue | High / Medium / Low colour bands + filters to batch-confirm strong matches and focus on the ambiguous middle |
 | Naming templates | 6 built-in + fully custom (default: Simple — `{performer} - {scene} ({site})`) with a **live preview** and unknown-variable warnings; the Performer preset leads the *file name* with the performer, and the preview warns when "No subfolders" would drop `{performer}` from the name |
-| Metadata write modes | **Remux + NFO** (default), **Remux only**, **Smart in-place** (`mkvpropedit`/`AtomicParsley`), **Embedded only**, or **NFO only** |
+| Metadata write modes | **Remux + NFO** (default), **Remux only**, **Smart in-place** (`mkvpropedit`/`AtomicParsley`), **Embedded only**, **Sidecars only** (`.nfo` + poster), **NFO only**, or **Poster only** |
 | Clear stale metadata | Optional Settings toggle: embedding starts from a blank slate instead of merging over the file's existing tags — for files that arrived with wrong or dated embedded metadata. Audio/subtitle language tags are always kept |
 | NFO sidecars | Kodi/Jellyfin/Plex-compatible `.nfo` with synopsis, provider link, fanart backdrop, actor thumbnails, runtime and stream details |
 | In-app updates | A dismissible banner announces new releases (even in long-lived tabs); desktop builds download, sha256-verify and install the update from inside the app. A release that publishes no SHA-256 checksum for the package is never downloaded or installed automatically; the card links to the release page instead. The checksum comes from the same GitHub release, so it proves the file is what that release published, not who published it. A **Check for updates** button in Settings queries GitHub on demand (30s rate floor; honest found / up-to-date / unreachable feedback; respects `AMM_UPDATE_CHECK=0`) |
@@ -265,7 +265,7 @@ Scan → Match → Review → Rename
 
 5. **Rename** — Pick the **Metadata** write mode and an **Action**, then click **Rename**:
    - **Action:** TEST *(preview only — always try first)* · MOVE · COPY · HARDLINK *(same filesystem)* · SYMLINK
-   - **Metadata:** **Remux — file + .nfo** *(default — FFmpeg rewrite + sidecar)* · **Remux only** · **Both — file + .nfo** *(instant `mkvpropedit`/`AtomicParsley` in-place tagging where possible)* · **Embedded only** · **Sidecar only** — see [Metadata Write Modes](#metadata-write-modes)
+   - **Metadata:** **Remux — file + .nfo** *(default — FFmpeg rewrite + sidecar)* · **Remux only** · **Both — file + .nfo** *(instant `mkvpropedit`/`AtomicParsley` in-place tagging where possible)* · **Embedded only** · **Sidecars only** · **NFO only** · **Poster only** — see [Metadata Write Modes](#metadata-write-modes)
 
 Metadata is written in the background after the files move; a progress banner tracks it and survives a page refresh. A `.nfo` sidecar is written alongside each file for Kodi/Jellyfin/Plex.
 
@@ -277,7 +277,11 @@ Metadata is written in the background after the files move; a progress banner tr
 | **Remux only (in file)** | Same FFmpeg rewrite, no `.nfo` | Embedded tags without sidecar clutter |
 | **Both — file + .nfo** | Tags MKV via `mkvpropedit` / MP4 via `AtomicParsley` **in place** (no remux), falls back to FFmpeg, plus `.nfo` | Large files / slow NAS — near-instant, minimal bandwidth |
 | **Embedded only (in file)** | In-place tags (remux fallback), no `.nfo` | Container tags only |
-| **Sidecar only (.nfo)** | Writes just the `.nfo`, leaves the video untouched | Players that read sidecars (Jellyfin/Plex/Kodi); avoids rewriting files |
+| **Sidecars only (.nfo + poster)** | Writes the `.nfo` and the scene's `-poster.jpg`, leaves the video untouched | Players that read sidecars (Jellyfin/Plex/Kodi); avoids rewriting files |
+| **NFO only (no poster)** | Writes just the `.nfo` | Refreshing metadata without touching artwork |
+| **Poster only** | Downloads just the scene's `-poster.jpg`, replacing an existing one | Filling in or refreshing posters on an organized library |
+
+**Remux — file + .nfo**, **Both** and **Sidecars only** download the poster too, and a poster that can't be downloaded marks the file's row with the reason. A file whose name already matches the template stays where it is and still gets what the mode writes, so with **Move** and the same template, **NFO only** and **Poster only** write sidecars for files you organized earlier.
 
 The toolbar picker applies to the current session; the persistent default is set in **Settings → Default metadata write**.
 
