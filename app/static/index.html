@@ -44,6 +44,7 @@
                     <option value="tpdb">ThePornDB</option>
                     <option value="stashdb" selected>StashDB</option>
                 </select>
+                <span id="provider-status" class="provider-status" role="status" hidden></span>
                 <select id="action" class="glass-select" data-i18n-attr="title" data-i18n="toolbar.action">
                     <option value="test" data-i18n="toolbar.action.test">Test (Dry Run)</option>
                     <option value="move" data-i18n="toolbar.action.move">Move</option>
@@ -66,6 +67,13 @@
                     <option value="fail" data-i18n="toolbar.conflict.fail">Fail</option>
                 </select>
                 <div class="fusion-nav">
+                    <button id="btn-commands" class="glass-btn" type="button" data-i18n-attr="title" data-i18n="commands.title" title="Commands and shortcuts">
+                        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                            <rect x="2" y="6" width="20" height="12" rx="2"/>
+                            <path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/>
+                        </svg>
+                        <span data-i18n="commands.button">Commands</span>
+                    </button>
                     <button id="btn-library" class="glass-btn" title="Library — catalog stats &amp; duplicates">
                         <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                             <ellipse cx="12" cy="5" rx="9" ry="3"/>
@@ -145,6 +153,8 @@
             <label class="cb-label" title="" data-i18n-attr="title" data-i18n="match.rematch_hint"><input type="checkbox" id="ignore-cache"><span data-i18n="match.rematch">Re-match</span></label>
             <label class="cb-label"><input type="checkbox" id="flat-rename" checked><span data-i18n="toolbar.no_subfolders">No subfolders</span></label>
             <div class="scanbar-actions">
+                <button id="btn-inbox" class="glass-btn" type="button" hidden><span data-i18n="inbox.button">Inbox</span> <b id="inbox-count"></b></button>
+                <button id="btn-continue-review" class="glass-btn" type="button" data-i18n="review.continue" hidden>Continue review</button>
                 <button id="btn-scan" class="glass-btn btn-scan" data-i18n="nav.scan">Scan</button>
                 <button id="btn-stop-scan" class="glass-btn btn-stop-scan hidden" data-i18n="nav.stop_scan">Stop</button>
                 <button id="btn-match" class="glass-btn btn-match" data-i18n="nav.match" disabled>Match</button>
@@ -156,6 +166,8 @@
                 </button>
             </div>
             </div>
+            <!-- Saved review workspace (R03): where this review is saved, or a conflict to resolve. -->
+            <div id="review-status" class="review-status" aria-live="polite" hidden></div>
         </section>
 
         <!-- ═══ Status ═══ -->
@@ -279,6 +291,31 @@
 
                 <div class="set-row">
                     <span class="set-main">
+                        <span class="set-label" id="settings-provider-concurrency-label" data-i18n="settings.provider_concurrency">Requests to each provider at the same time</span>
+                        <span class="set-hint" data-i18n="settings.provider_concurrency_hint">Shared by every match, in every tab. When a provider asks the app to slow down, it waits as asked (up to a minute) and tries again; lower this if lookups keep failing with "rate limited".</span>
+                    </span>
+                    <span class="set-ctl provider-limits" role="group" aria-labelledby="settings-provider-concurrency-label">
+                        <label for="settings-provider-concurrency-tpdb">ThePornDB</label>
+                        <select id="settings-provider-concurrency-tpdb" class="glass-input settings-select" data-provider="tpdb">
+                            <option value="1">1</option>
+                            <option value="2">2</option>
+                            <option value="3">3</option>
+                            <option value="4">4</option>
+                            <option value="5">5</option>
+                        </select>
+                        <label for="settings-provider-concurrency-stashdb">StashDB</label>
+                        <select id="settings-provider-concurrency-stashdb" class="glass-input settings-select" data-provider="stashdb">
+                            <option value="1">1</option>
+                            <option value="2">2</option>
+                            <option value="3">3</option>
+                            <option value="4">4</option>
+                            <option value="5">5</option>
+                        </select>
+                    </span>
+                </div>
+
+                <div class="set-row">
+                    <span class="set-main">
                         <label class="set-label" for="settings-contribute-fp" data-i18n="settings.contribute_fp">Contribute fingerprints to StashDB (sends data to an external service)</label>
                         <!-- amber, not muted: the one setting here that sends
                              anything off the machine -->
@@ -353,15 +390,69 @@
                      Rendered entirely by renderUpdateCard() in core.js: one
                      state machine drives this card, the top banner and the
                      restart prompt. -->
+                <h4 class="settings-section-title" data-i18n="watch.title">Watched folders</h4>
+                <span class="set-hint" data-i18n="watch.hint">New videos in these folders wait in the Inbox once they stop changing. Nothing is organized until you review them.</span>
+                <div id="watch-list" class="watch-list"></div>
+                <div class="watch-add">
+                    <label for="watch-path" class="visually-hidden" data-i18n="watch.title">Watched folders</label>
+                    <input type="text" id="watch-path" class="glass-input" spellcheck="false" autocomplete="off" aria-describedby="watch-error"
+                           data-i18n-attr="placeholder" data-i18n="watch.path_placeholder" placeholder="/path/to/downloads">
+                    <button id="watch-add" class="glass-btn" type="button" data-i18n="watch.add">Watch</button>
+                </div>
+                <small id="watch-error" class="field-error" aria-live="polite"></small>
+
+                <h4 class="settings-section-title" data-i18n="backup.title">Backup and restore</h4>
+                <span class="set-hint" data-i18n="backup.hint">A backup holds the app's own records: the library catalog, match decisions, field choices, aliases, saved reviews, watched folders, history and the copies that make NFO changes undoable. It never contains your videos. Make one before an upgrade or a move to another machine.</span>
+                <div class="set-row">
+                    <span class="set-main">
+                        <label class="set-label" for="backup-keys" data-i18n="backup.include_keys">Include API keys</label>
+                        <span class="set-hint is-warn" data-i18n="backup.include_keys_hint">Off by default. A backup with keys holds them in plain text — keep it as safe as the keys themselves.</span>
+                    </span>
+                    <span class="set-ctl is-check">
+                        <input type="checkbox" id="backup-keys">
+                    </span>
+                </div>
+                <div class="watch-add">
+                    <button id="backup-create" class="glass-btn" type="button" data-i18n="backup.create">Back up now</button>
+                    <button id="backup-upload" class="glass-btn" type="button" data-i18n="backup.upload">Add a backup file…</button>
+                    <input type="file" id="backup-file" accept=".zip,application/zip" hidden>
+                </div>
+                <div id="backup-list" class="watch-list"></div>
+                <div id="backup-preview" class="backup-preview" hidden aria-live="polite"></div>
+
                 <h4 class="settings-section-title" data-i18n="settings.section_update">Software update</h4>
                 <div id="update-card-slot"></div>
             </div>
             <div class="modal-footer">
-                <button id="settings-cancel" class="btn btn-secondary" data-i18n="settings.cancel">Cancel</button>
+                <button id="settings-cancel" class="btn btn-secondary" data-i18n="settings.cancel" data-dialog-cancel>Cancel</button>
                 <button id="settings-save" class="btn btn-primary" data-i18n="settings.save">Save</button>
             </div>
         </div>
     </div>
+
+    <!-- ═══ Commands and shortcuts (R14) ═══ -->
+    <div id="command-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="command-modal-title">
+        <div class="modal-content glass-panel command-card">
+            <div class="modal-header">
+                <h3 id="command-modal-title" data-i18n="commands.title">Commands and shortcuts</h3>
+                <button class="modal-close" id="command-close" type="button" aria-label="Close" data-dialog-cancel>&times;</button>
+            </div>
+            <div class="modal-body">
+                <p id="command-context" class="set-hint"></p>
+                <label for="command-filter" class="visually-hidden" data-i18n="commands.filter_label">Find a command</label>
+                <input type="text" id="command-filter" class="glass-input" role="combobox" aria-controls="command-list"
+                       aria-expanded="true" aria-autocomplete="list" autocomplete="off" spellcheck="false" data-dialog-initial
+                       data-i18n-attr="placeholder" data-i18n="commands.filter_placeholder" placeholder="Type to find a command">
+                <ul id="command-list" class="command-list" role="listbox" data-i18n-attr="aria-label" data-i18n="commands.title" aria-label="Commands and shortcuts"></ul>
+                <p id="command-capture" class="set-hint" aria-live="polite"></p>
+                <p class="set-hint" data-i18n="commands.hint">Keys work when no dialog is open and you are not typing in a field. Rename always shows its preview first.</p>
+            </div>
+            <div class="modal-footer">
+                <button id="command-reset" class="btn btn-secondary" type="button" data-i18n="commands.reset">Reset keys</button>
+            </div>
+        </div>
+    </div>
+    <div id="command-status" class="visually-hidden" aria-live="polite"></div>
 
     <!-- ═══ Confirm Modal ═══ -->
     <div id="confirm-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="confirm-modal-title">
@@ -372,7 +463,7 @@
             <div class="modal-body">
                 <p id="confirm-modal-message" style="margin:0 0 1.2rem;white-space:pre-wrap"></p>
                 <div style="display:flex;gap:.8rem;justify-content:flex-end">
-                    <button id="confirm-modal-cancel" class="btn btn-secondary" data-i18n="confirm.cancel">Cancel</button>
+                    <button id="confirm-modal-cancel" class="btn btn-secondary" data-i18n="confirm.cancel" data-dialog-cancel data-dialog-initial>Cancel</button>
                     <button id="confirm-modal-ok" class="btn btn-primary" data-i18n="confirm.ok">Confirm</button>
                 </div>
             </div>
@@ -399,18 +490,18 @@
                 <div id="preview-modal-footnote" class="pm-footnote" hidden></div>
             </div>
             <div class="modal-footer" style="display:flex;gap:.8rem;justify-content:flex-end;padding:.8rem 1.2rem">
-                <button id="preview-modal-cancel" class="btn btn-secondary" data-i18n="preview_modal.cancel">Cancel</button>
+                <button id="preview-modal-cancel" class="btn btn-secondary" data-i18n="preview_modal.cancel" data-dialog-cancel>Cancel</button>
                 <button id="preview-modal-confirm" class="btn btn-primary" data-i18n="preview_modal.proceed">Proceed</button>
             </div>
         </div>
     </div>
 
     <!-- ═══ Browse Modal ═══ -->
-    <div id="browse-modal" class="modal hidden">
+    <div id="browse-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="browse-modal-title">
         <div class="modal-content glass-panel">
             <div class="modal-header">
-                <h3 data-i18n="modal.browse_title">Browse</h3>
-                <button class="modal-close" id="modal-close">&times;</button>
+                <h3 id="browse-modal-title" data-i18n="modal.browse_title">Browse</h3>
+                <button class="modal-close" id="modal-close" aria-label="Close">&times;</button>
             </div>
             <div class="modal-body">
                 <!-- Docker / browser only: the desktop builds hand off to the OS
@@ -436,18 +527,18 @@
             </div>
             <div class="modal-footer b-foot">
                 <span id="selection-counter" class="b-count"></span>
-                <button id="browse-cancel" class="btn btn-secondary" data-i18n="modal.browse_cancel">Cancel</button>
+                <button id="browse-cancel" class="btn btn-secondary" data-i18n="modal.browse_cancel" data-dialog-cancel>Cancel</button>
                 <button id="browse-select" class="btn btn-primary" data-i18n="modal.browse_select">Select folder</button>
             </div>
         </div>
     </div>
 
     <!-- ═══ History Modal ═══ -->
-    <div id="history-modal" class="modal hidden">
+    <div id="history-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="history-modal-title">
         <div class="modal-content glass-panel">
             <div class="modal-header">
-                <h3 data-i18n="modal.history_title">Rename History</h3>
-                <button class="modal-close" id="history-close">&times;</button>
+                <h3 id="history-modal-title" data-i18n="modal.history_title">Rename History</h3>
+                <button class="modal-close" id="history-close" aria-label="Close" data-dialog-cancel>&times;</button>
             </div>
             <div class="modal-body">
                 <!-- note stays pinned; only the rows scroll -->
@@ -461,12 +552,66 @@
         </div>
     </div>
 
-    <!-- ═══ Library Modal (catalog stats + duplicates) ═══ -->
-    <div id="library-modal" class="modal hidden">
+    <!-- ═══ Update Metadata Modal (R08) ═══ -->
+    <div id="patch-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="patch-modal-title">
+        <div class="modal-content glass-panel" style="max-width:760px;width:95vw">
+            <div class="modal-header">
+                <h3 id="patch-modal-title" data-i18n="patch.title">Update metadata</h3>
+                <button class="modal-close" id="patch-close" aria-label="Close" data-dialog-cancel>&times;</button>
+            </div>
+            <div class="modal-body">
+                <p class="set-hint" data-i18n="patch.hint">Changes only the fields you tick, in the selected files. Nothing is renamed or moved, and a value that is already right is not written.</p>
+                <fieldset class="patch-fields">
+                    <legend data-i18n="patch.fields">Fields</legend>
+                    <label><input type="checkbox" value="title"><span data-i18n="merge.field_title">Title</span></label>
+                    <label><input type="checkbox" value="release_date"><span data-i18n="merge.field_release_date">Release date</span></label>
+                    <label><input type="checkbox" value="site"><span data-i18n="merge.field_site">Site</span></label>
+                    <label><input type="checkbox" value="performers"><span data-i18n="merge.field_performers">Performers</span></label>
+                    <label><input type="checkbox" value="tags"><span data-i18n="merge.field_tags">Tags</span></label>
+                    <label><input type="checkbox" value="description"><span data-i18n="merge.field_description">Description</span></label>
+                </fieldset>
+                <label class="patch-mode"><span data-i18n="patch.mode">Write to</span>
+                    <select id="patch-mode" class="glass-select">
+                        <option value="nfo_only" data-i18n="toolbar.metadata.sidecar">Sidecar only (.nfo)</option>
+                        <option value="smart" data-i18n="toolbar.metadata.both">Both — file + .nfo</option>
+                        <option value="embed_only" data-i18n="toolbar.metadata.embedded">Embedded only (in file)</option>
+                        <option value="embed" data-i18n="toolbar.metadata.remux">Remux — file + .nfo</option>
+                        <option value="remux_only" data-i18n="toolbar.metadata.remux_only">Remux only (in file)</option>
+                    </select>
+                </label>
+                <div id="patch-summary" class="patch-summary" aria-live="polite"></div>
+                <div id="patch-diff" class="patch-diff"></div>
+            </div>
+            <div class="modal-footer">
+                <button id="patch-cancel" class="btn btn-secondary" data-i18n="confirm.cancel">Cancel</button>
+                <button id="patch-preview" class="btn btn-secondary" data-i18n="patch.preview">Preview</button>
+                <button id="patch-apply" class="btn btn-primary" data-i18n="patch.apply" disabled>Apply</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- ═══ Saved Reviews Modal (R03) ═══ -->
+    <div id="review-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="review-modal-title">
         <div class="modal-content glass-panel">
             <div class="modal-header">
-                <h3 data-i18n="library.title">Library</h3>
-                <button class="modal-close" id="library-close">&times;</button>
+                <h3 id="review-modal-title" data-i18n="review.title">Saved reviews</h3>
+                <button class="modal-close" id="review-close" aria-label="Close" data-dialog-cancel>&times;</button>
+            </div>
+            <div class="modal-body">
+                <div id="review-list" class="review-list"></div>
+            </div>
+            <div class="modal-footer">
+                <button id="review-ok" class="glass-btn btn-primary" data-i18n="modal.history_close">Close</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- ═══ Library Modal (catalog stats + duplicates) ═══ -->
+    <div id="library-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="library-modal-title">
+        <div class="modal-content glass-panel">
+            <div class="modal-header">
+                <h3 id="library-modal-title" data-i18n="library.title">Library</h3>
+                <button class="modal-close" id="library-close" aria-label="Close" data-dialog-cancel>&times;</button>
             </div>
             <div class="modal-body">
                 <div id="library-stats" class="library-stats"></div>
@@ -480,20 +625,20 @@
     </div>
 
     <!-- ═══ Manual Edit Modal ═══ -->
-    <div id="manual-edit-modal" class="modal hidden">
+    <div id="manual-edit-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="manual-edit-modal-title">
         <div class="modal-content glass-panel" style="max-width: 800px;">
             <div class="modal-header">
-                <h3 data-i18n="modal.manual_edit_title">Manual Metadata Entry</h3>
-                <button class="modal-close" id="manual-edit-close">&times;</button>
+                <h3 id="manual-edit-modal-title" data-i18n="modal.manual_edit_title">Manual Metadata Entry</h3>
+                <button class="modal-close" id="manual-edit-close" aria-label="Close">&times;</button>
             </div>
             <div class="modal-body" style="max-height: 70vh; overflow-y: auto;">
                 <div style="margin-bottom: 20px;">
-                    <label style="display: block; margin-bottom: 5px; color: var(--text-secondary);">File:</label>
+                    <label style="display: block; margin-bottom: 5px; color: var(--text-secondary);" data-i18n="manual.file_label">File:</label>
                     <div id="manual-edit-filename" style="padding: 10px; background: var(--raised); border-radius: 8px; font-size: 14px;"></div>
                 </div>
 
                 <div style="margin-bottom: 15px;">
-                    <label style="display: block; margin-bottom: 5px; color: var(--text-secondary);" data-i18n="manual.stashdb_url_label">StashDB Scene URL</label>
+                    <label style="display: block; margin-bottom: 5px; color: var(--text-secondary);" for="manual-stashdb-url" data-i18n="manual.stashdb_url_label">StashDB Scene URL</label>
                     <div style="display: flex; gap: 8px;">
                         <input type="text" id="manual-stashdb-url" class="glass-input" style="flex: 1;" autocomplete="off" data-i18n-attr="placeholder" data-i18n="manual.stashdb_url_placeholder" placeholder="https://stashdb.org/scenes/…">
                         <button id="manual-stashdb-fetch" class="glass-btn" data-i18n="manual.stashdb_fetch">Fetch</button>
@@ -502,7 +647,7 @@
                 </div>
 
                 <div style="margin-bottom: 15px;">
-                    <label style="display: block; margin-bottom: 5px; color: var(--text-secondary);" data-i18n="manual.tpdb_url_label">ThePornDB Scene URL</label>
+                    <label style="display: block; margin-bottom: 5px; color: var(--text-secondary);" for="manual-tpdb-url" data-i18n="manual.tpdb_url_label">ThePornDB Scene URL</label>
                     <div style="display: flex; gap: 8px;">
                         <input type="text" id="manual-tpdb-url" class="glass-input" style="flex: 1;" autocomplete="off" data-i18n-attr="placeholder" data-i18n="manual.tpdb_url_placeholder" placeholder="https://theporndb.net/scenes/…">
                         <button id="manual-tpdb-fetch" class="glass-btn" data-i18n="manual.tpdb_fetch">Fetch</button>
@@ -511,12 +656,12 @@
                 </div>
 
                 <div style="margin-bottom: 15px;">
-                    <label style="display: block; margin-bottom: 5px; color: var(--text-secondary);">Scene Title *</label>
-                    <input type="text" id="manual-title" class="glass-input" placeholder="Enter scene title" required>
+                    <label style="display: block; margin-bottom: 5px; color: var(--text-secondary);" for="manual-title" data-i18n="manual.scene_title_label">Scene Title *</label>
+                    <input type="text" id="manual-title" class="glass-input" data-i18n-attr="placeholder" data-i18n="manual.title_placeholder" placeholder="Enter scene title" required>
                 </div>
 
                 <div style="margin-bottom: 15px;">
-                    <label style="display: block; margin-bottom: 5px; color: var(--text-secondary);" data-i18n="manual.description_label">Description</label>
+                    <label style="display: block; margin-bottom: 5px; color: var(--text-secondary);" for="manual-description" data-i18n="manual.description_label">Description</label>
                     <textarea id="manual-description" class="glass-input" rows="3" style="resize: vertical;"
                               data-i18n-attr="placeholder" data-i18n="manual.description_placeholder"
                               placeholder="Scene synopsis — filled automatically by Fetch, or write your own"></textarea>
@@ -524,42 +669,42 @@
 
                 <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 15px; margin-bottom: 15px;">
                     <div>
-                        <label style="display: block; margin-bottom: 5px; color: var(--text-secondary);">Site/Studio</label>
+                        <label style="display: block; margin-bottom: 5px; color: var(--text-secondary);" for="manual-site" data-i18n="manual.site_label">Site/Studio</label>
                         <div style="position: relative;">
-                            <input type="text" id="manual-site" class="glass-input" placeholder="Type to search studios…" autocomplete="off">
+                            <input type="text" id="manual-site" class="glass-input" data-i18n-attr="placeholder" data-i18n="manual.site_placeholder" placeholder="Type to search studios…" autocomplete="off">
                             <ul id="site-suggestions" style="display:none;"></ul>
                         </div>
                     </div>
                     <div>
-                        <label style="display: block; margin-bottom: 5px; color: var(--text-secondary);">Release Date</label>
-                        <input type="date" id="manual-date" class="glass-input" min="1900-01-01">
+                        <label style="display: block; margin-bottom: 5px; color: var(--text-secondary);" for="manual-date" data-i18n="manual.date_label">Release Date</label>
+                        <input type="date" id="manual-date" class="glass-input" min="1900-01-01" aria-describedby="manual-date-error">
                         <small id="manual-date-error" class="field-error" aria-live="polite"></small>
                     </div>
                 </div>
 
                 <div style="margin-bottom: 15px;">
-                    <label style="display: block; margin-bottom: 5px; color: var(--text-secondary);">Performers</label>
+                    <label style="display: block; margin-bottom: 5px; color: var(--text-secondary);" for="manual-performer-input" data-i18n="manual.performers_label">Performers</label>
                     <div style="display: flex; gap: 8px; margin-bottom: 8px;">
-                        <input type="text" id="manual-performer-input" class="glass-input" placeholder="Enter performer name" style="flex: 1;">
-                        <button id="manual-add-performer" class="glass-btn">+ Add</button>
+                        <input type="text" id="manual-performer-input" class="glass-input" data-i18n-attr="placeholder" data-i18n="manual.performers_placeholder" placeholder="Enter performer name" style="flex: 1;">
+                        <button id="manual-add-performer" class="glass-btn" data-i18n="manual.performers_add">+ Add</button>
                     </div>
                     <div id="manual-performers-list" style="display: flex; flex-wrap: wrap; gap: 8px;"></div>
                 </div>
 
                 <div style="margin-bottom: 15px;">
-                    <label style="display: block; margin-bottom: 5px; color: var(--text-secondary);">Tags/Genres</label>
+                    <label style="display: block; margin-bottom: 5px; color: var(--text-secondary);" for="manual-tag-input" data-i18n="manual.tags_label">Tags/Genres</label>
                     <div style="display: flex; gap: 8px; margin-bottom: 8px; position: relative;">
-                        <input type="text" id="manual-tag-input" class="glass-input" placeholder="Type or pick a tag…" style="flex: 1;" autocomplete="off">
-                        <button id="manual-add-tag" class="glass-btn">+ Add</button>
+                        <input type="text" id="manual-tag-input" class="glass-input" data-i18n-attr="placeholder" data-i18n="manual.tags_placeholder" placeholder="Type or pick a tag…" style="flex: 1;" autocomplete="off">
+                        <button id="manual-add-tag" class="glass-btn" data-i18n="manual.tags_add">+ Add</button>
                         <ul id="tag-suggestions" style="display:none;"></ul>
                     </div>
                     <div id="manual-tags-list" style="display: flex; flex-wrap: wrap; gap: 8px;"></div>
                 </div>
 
                 <div style="margin-bottom: 15px;">
-                    <label style="display: block; margin-bottom: 5px; color: var(--text-secondary);">Quality</label>
+                    <label style="display: block; margin-bottom: 5px; color: var(--text-secondary);" for="manual-quality" data-i18n="manual.quality_label">Quality</label>
                     <select id="manual-quality" class="glass-select">
-                        <option value="">Select quality</option>
+                        <option value="" data-i18n="manual.quality_placeholder">Select quality</option>
                         <option value="480p">480p</option>
                         <option value="720p">720p</option>
                         <option value="1080p">1080p</option>
@@ -568,10 +713,18 @@
                     </select>
                 </div>
 
+                <!-- R05: per-field sources, locks and history. Closed by default, so the
+                     simple editor above is unchanged. -->
+                <details id="manual-sources" class="manual-sources">
+                    <summary data-i18n="merge.sources_title">Sources and changes</summary>
+                    <p class="set-hint" data-i18n="merge.sources_hint">Choose, field by field, which source to keep. A locked field keeps its value when the file is matched again.</p>
+                    <div id="manual-sources-body"></div>
+                </details>
+
                 <div id="manual-thumbnails-section" style="margin-bottom: 15px; display: none;">
                     <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px;">
-                        <label style="color: var(--text-secondary);">Select Thumbnail</label>
-                        <button id="manual-generate-thumbnails" class="glass-btn" style="font-size: 12px;">🎬 Generate Thumbnails</button>
+                        <label style="color: var(--text-secondary);" data-i18n="manual.thumbnails_label">Select Thumbnail</label>
+                        <button id="manual-generate-thumbnails" class="glass-btn" style="font-size: 12px;" data-i18n="manual.thumbnails_generate">🎬 Generate Thumbnails</button>
                     </div>
                     <div id="manual-thumbnails-grid" style="display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px;"></div>
                 </div>
@@ -581,7 +734,7 @@
                     <input type="checkbox" id="manual-rename-template" checked>
                     <span data-i18n="manual.rename_with_template">Rename file using the naming template</span>
                 </label>
-                <button id="manual-edit-cancel" class="glass-btn" data-i18n="modal.manual_edit_cancel">Cancel</button>
+                <button id="manual-edit-cancel" class="glass-btn" data-i18n="modal.manual_edit_cancel" data-dialog-cancel>Cancel</button>
                 <button id="manual-edit-save" class="glass-btn btn-primary" data-i18n="modal.manual_edit_save">Save Metadata</button>
             </div>
         </div>
@@ -687,6 +840,7 @@
          concern. Plain ordered scripts (no bundler/build step) sharing global
          scope, so inline on* handlers keep working. core.js first (shared state,
          i18n, helpers, bootstrap); feature modules after. -->
+    <script src="/static/js/dialogs.js"></script>
     <script src="/static/js/core.js"></script>
     <script src="/static/js/scan.js"></script>
     <script src="/static/js/match.js"></script>
@@ -695,5 +849,10 @@
     <script src="/static/js/manual.js"></script>
     <script src="/static/js/ui.js"></script>
     <script src="/static/js/contextmenu.js"></script>
+    <script src="/static/js/review.js"></script>
+    <script src="/static/js/watch.js"></script>
+    <script src="/static/js/patch.js"></script>
+    <script src="/static/js/backup.js"></script>
+    <script src="/static/js/commands.js"></script>
 </body>
 </html>

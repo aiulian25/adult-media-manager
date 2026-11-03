@@ -8,6 +8,11 @@
 let _scanEventSource = null;   // active SSE handle, or null
 let _scanStopped = false;      // true when the user pressed Stop
 let _scanResolve = null;       // resolves the scanFolder() promise on stop
+// Results show while the scan runs (F27), redrawn at most every
+// STREAM_RENDER_INTERVAL_MS. These carry the reader's view across redraws.
+let _scanDecided = 0;               // files whose default selection has been applied
+const _scanExpandedLists = new Set(); // list ids whose "Show all" was clicked
+const _scanLiveRender = _throttledRender(_renderLiveScan);
 
 // Toggle the Stop button in for the Scan button while a scan is running.
 function _setScanRunning(running) {
@@ -22,6 +27,7 @@ function stopScan() {
     _scanStopped = true;
     try { _scanEventSource.close(); } catch (_) { /* ignore */ }
     _scanEventSource = null;
+    _scanLiveRender.cancel();
     _finishScan({ stopped: true, path: scanPath.value.trim() });
     if (_scanResolve) { _scanResolve(); _scanResolve = null; }
 }
@@ -39,6 +45,10 @@ async function scanFolder() {
     btnMatch.disabled = true;
     _scanStopped = false;
     scannedFiles = [];
+    selectedScannedIndices = new Set();
+    _reviewDetach();   // a new scan is a new review workspace (R03)
+    _scanDecided = 0;
+    _scanExpandedLists.clear();
 
     // Stage 1: register a server-side session (POST avoids URL-size limits and
     // runs path validation up front, returning 422 on a bad/missing path).
@@ -94,14 +104,20 @@ async function scanFolder() {
             showStatus(t('status.scanning_file', { done: d.done, total: d.total, filename: short }));
         });
 
+        // Folders are listed before any file can be reported.
+        es.addEventListener('stage', () => showStatus(t('status.scan_listing')));
+
         es.addEventListener('result', (e) => {
             const d = JSON.parse(e.data);
-            if (d.file) scannedFiles.push(d.file);
+            if (!d.file) return;
+            scannedFiles.push(d.file);
+            _scanLiveRender.request();
         });
 
         es.addEventListener('done', (e) => {
             es.close();
             _scanEventSource = null;
+            _scanLiveRender.cancel();
             const d = JSON.parse(e.data);
             _finishScan({ stopped: !!d.stopped, path, skipped: d.skipped });
             _scanResolve = null;
@@ -111,6 +127,7 @@ async function scanFolder() {
         es.addEventListener('error', (e) => {
             es.close();
             _scanEventSource = null;
+            _scanLiveRender.cancel();
             _scanResolve = null;
             // A user-initiated Stop closes the stream itself (handled in stopScan),
             // so a stray error after that is expected — ignore it.
@@ -127,6 +144,15 @@ async function scanFolder() {
             resolve();
         });
     });
+}
+
+/** A redraw while the scan runs. Postponed while focus is on something it
+ *  could not find again afterwards, so a redraw never yanks the keyboard. */
+function _renderLiveScan() {
+    const focus = _resultsFocusKey();
+    if (focus === undefined) { _scanLiveRender.request(); return; }
+    displayScannedFiles();
+    _restoreResultsFocus(focus);
 }
 
 // Finalise a scan run: render results (or the right empty/error/stopped state),
@@ -316,9 +342,10 @@ function _renderScannedRows(listEl, entries, rowFn) {
         if (!cb) return;
         toggleScannedFile(parseInt(cb.dataset.index, 10), cb.checked);
     });
-    append(entries.slice(0, SCAN_RENDER_CAP));
+    const cap = _scanExpandedLists.has(listEl.id) ? entries.length : SCAN_RENDER_CAP;
+    append(entries.slice(0, cap));
 
-    const rest = entries.slice(SCAN_RENDER_CAP);
+    const rest = entries.slice(cap);
     if (rest.length === 0) return;
 
     const btn = document.createElement('button');
@@ -327,6 +354,7 @@ function _renderScannedRows(listEl, entries, rowFn) {
     btn.textContent = t('scan.show_all', { count: rest.length });
     btn.addEventListener('click', () => {
         btn.remove();
+        _scanExpandedLists.add(listEl.id);   // later redraws keep it expanded
         append(rest);
         _updateScannedUI();   // sync dim/selection state for the newly added rows
     });
@@ -384,8 +412,16 @@ function displayScannedFiles() {
         (f.already_organized ? orgEntries : newEntries).push([i, f]);
     });
 
-    // Only new files are selected by default — never touch already-organised ones
-    selectedScannedIndices = new Set(newEntries.map(([i]) => i));
+    // Only new files are selected by default — never touch already-organised ones.
+    // A file keeps the choice made for it in an earlier redraw; only files that
+    // arrived since get the default. Hidden ones (a subtitle riding with its
+    // video) leave the selection, as they would have from the start.
+    const listed = new Set([...newEntries, ...orgEntries].map(([i]) => i));
+    const kept = [...selectedScannedIndices].filter(i => i < _scanDecided && listed.has(i));
+    const arrived = newEntries.map(([i]) => i).filter(i => i >= _scanDecided);
+    selectedScannedIndices = new Set([...kept, ...arrived]);
+    _scanDecided = scannedFiles.length;
+    const organizedOpen = !!document.getElementById('organized-section')?.open;
 
     // Both sections are sections of ONE full-bleed surface, in the same idiom
     // as the embed queue / unmatched / Rename Results: 16px control column,
@@ -396,6 +432,7 @@ function displayScannedFiles() {
     if (orgEntries.length > 0) {
         const details = _sfEl('details', 'glass-panel scan-section');
         details.id = 'organized-section';
+        details.open = organizedOpen;
         const head = _sfEl('summary', 'sf-head');
         const tick = _sfEl('span', 'sf-cb');
         tick.appendChild(_sfEl('span', 'sf-head-glyph', '✓'));
@@ -452,6 +489,8 @@ function displayScannedFiles() {
         _renderScannedRows(document.getElementById('organized-file-list'), orgEntries, _scannedOrgRow);
     }
 
+    _updateScannedUI();   // counts, Select All and dimming follow the kept selection
+
     // A real file is now available — refresh the live template preview.
     updateTemplatePreview();
 }
@@ -499,6 +538,7 @@ function _updateScannedUI() {
         const row = document.getElementById(`scanned-item-${i}`);
         if (row) row.classList.toggle('unselected', !selectedScannedIndices.has(i));
     });
-    btnMatch.disabled = sel === 0;
+    // Matching waits for the scan: a running scan is still adding files.
+    btnMatch.disabled = sel === 0 || _scanEventSource !== null;
 }
 

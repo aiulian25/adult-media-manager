@@ -8,20 +8,40 @@ set -e
 # UMASK controls the permission bits of new files created by the container.
 # Default 002 → new files are 664 (group-writable), new dirs are 775.
 # Use 022 if you want stricter 644/755 defaults.
-PUID=${PUID:-1000}
-PGID=${PGID:-1000}
+DEFAULT_ID=1000
+HIGHEST_ID=4294967294
+# The app's built-in media roots, from ALLOWED_ROOTS in app/main.py.
+MEDIA_MOUNT_PATTERN='^/(media|mnt|downloads|organized|home|srv|nas|storage|run/media)(/|$)'
+PROCESS_HOME=/tmp
 UMASK=${UMASK:-002}
 
-# Create group if it doesn't exist
-if ! getent group amm > /dev/null 2>&1; then
-    groupadd -g "${PGID}" amm
-fi
+fail_invalid_id() {
+    echo "ERROR: $1='$2' is not usable. Set $1 to a whole number from 1 to ${HIGHEST_ID} (run: id -u / id -g on the host). Nothing was changed." >&2
+    exit 1
+}
 
-# Create user if it doesn't exist
-# NOTE: -u uses $PUID (user id), not $PGID
-if ! getent passwd amm > /dev/null 2>&1; then
-    useradd -u "${PUID}" -g amm -s /bin/bash -m amm
-fi
+# Prints the ID as a plain decimal, so "0123" compares equal to what stat reports.
+validated_id() {
+    local setting="$1" value="$2"
+    [[ "$value" =~ ^[0-9]{1,10}$ ]] || fail_invalid_id "$setting" "$value"
+    local number=$((10#$value))
+    # Root is refused too: this server moves files on request.
+    if [ "$number" -lt 1 ] || [ "$number" -gt "$HIGHEST_ID" ]; then
+        fail_invalid_id "$setting" "$value"
+    fi
+    echo "$number"
+}
+
+# Every media volume actually mounted, including ones nested under /mnt. The bare
+# directories in the image are not media. mountinfo writes a space as \040.
+media_mounts() {
+    awk '{print $5}' /proc/self/mountinfo | grep -E "$MEDIA_MOUNT_PATTERN" | while read -r mount_point; do
+        printf '%b\n' "$mount_point"
+    done
+}
+
+PUID=$(validated_id PUID "${PUID:-$DEFAULT_ID}")
+PGID=$(validated_id PGID "${PGID:-$DEFAULT_ID}")
 
 # Ensure correct ownership of app data.
 #
@@ -39,31 +59,36 @@ fi
 #
 # Not detected: a mismatch DEEPER than one level (a file inside thumbnails/ owned
 # by root while thumbnails/ itself is not). Nothing in normal operation creates
-# that — the app writes as amm, and this runs before privileges are dropped — and
-# `docker exec <container> chown -R amm:amm /data` repairs it by hand.
-for _dir in /data /app; do
-    [ -d "$_dir" ] || continue
-    if [ -n "$(find "$_dir" -maxdepth 1 \( ! -user amm -o ! -group amm \) -print -quit 2>/dev/null)" ]; then
-        echo "Fixing ownership of $_dir (first run, restored data, or PUID/PGID change)…"
-        chown -R amm:amm "$_dir"
+# that — the app writes as PUID:PGID, and this runs before privileges are dropped — and
+# `docker exec <container> chown -R PUID:PGID /data` repairs it by hand.
+#
+# /app is not included: the image makes it world-readable and nothing writes there.
+apply_identity() {
+    if [ -n "$(find /data -maxdepth 1 \( ! -uid "$PUID" -o ! -gid "$PGID" \) -print -quit 2>/dev/null)" ]; then
+        echo "Fixing ownership of /data (first run, restored data, or PUID/PGID change)…"
+        chown -R "$PUID:$PGID" /data || echo "WARNING: could not change every file in /data to ${PUID}:${PGID}."
     fi
-done
 
-# Grant the container user write access to the media volume.
-# When the host directory is owned by root (or a different uid), rename
-# operations will fail with PermissionError for every file.  We chown
-# only the top-level mount-point directory itself and do NOT recurse into
-# all content (which could be very slow on large libraries).  Write
-# permission on the parent directory is all that is required for
-# rename/move operations on Linux (rename(2) only needs write on the
-# source and destination directories, not on individual files).
-# A 2>/dev/null || true guard makes this a best-effort operation so the
-# container still starts even if the filesystem is read-only.
-for _vol in /media /downloads /organized /mnt; do
-    if [ -d "$_vol" ] && [ "$(stat -c '%u' "$_vol")" != "$PUID" ]; then
-        chown "$PUID:$PGID" "$_vol" 2>/dev/null || true
-    fi
-done
+    # Media belongs to the host. Only an explicit opt-in touches it, and then only
+    # each mount point itself: renaming needs write access on the directory, not
+    # on the files inside it.
+    media_mounts | while read -r mount_point; do
+        if [ "${AMM_FIX_MEDIA_OWNERSHIP:-0}" = "1" ]; then
+            chown "$PUID:$PGID" "$mount_point" 2>/dev/null || true
+        fi
+        if ! gosu "$PUID:$PGID" test -w "$mount_point"; then
+            echo "WARNING: $mount_point is not writable by ${PUID}:${PGID}, so renames and moves there will fail. If it is not read-only on purpose, set PUID/PGID to its owner on the host, or set AMM_FIX_MEDIA_OWNERSHIP=1."
+        fi
+    done
+}
+
+CURRENT_ID="$(id -u):$(id -g)"
+if [ "$(id -u)" = "0" ]; then
+    apply_identity
+    CURRENT_ID="${PUID}:${PGID}"
+elif [ "$CURRENT_ID" != "${PUID}:${PGID}" ]; then
+    echo "NOTE: started as ${CURRENT_ID} by docker --user, so PUID/PGID (${PUID}:${PGID}) do not apply."
+fi
 
 # Apply the requested umask for all subsequent child processes
 umask "${UMASK}"
@@ -72,7 +97,7 @@ umask "${UMASK}"
 echo "========================================="
 echo "Adult Media Manager v${AMM_VERSION:-}"
 echo "========================================="
-echo "Running as UID:GID ${PUID}:${PGID}  umask ${UMASK}"
+echo "Running as UID:GID ${CURRENT_ID}  umask ${UMASK}"
 echo "Web UI: http://localhost:${AMM_PORT:-8887}"
 echo "Data directory: /data"
 echo "Media directory: /media"
@@ -89,10 +114,17 @@ echo "========================================="
 # break the SSE match stream and embed-status polling (see review item P7).
 # Pinning it explicitly also guards against a future change to uvicorn's default.
 if [ $# -eq 0 ]; then
-    exec gosu amm python -m uvicorn app.main:app \
+    set -- python -m uvicorn app.main:app \
         --host "${AMM_HOST:-0.0.0.0}" \
         --port "${AMM_PORT:-8887}" \
         --workers 1
-else
-    exec gosu amm "$@"
 fi
+
+export HOME="$PROCESS_HOME"
+if [ "$(id -u)" != "0" ]; then
+    exec "$@"
+fi
+# Numeric on purpose: any ID works, including one another image account already
+# holds, with no edit to /etc/passwd, so a read-only root filesystem works as well.
+# gosu resets HOME from the account database, hence env.
+exec gosu "$PUID:$PGID" env HOME="$PROCESS_HOME" "$@"

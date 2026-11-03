@@ -106,6 +106,12 @@ RUN pip install --no-cache-dir --require-hashes -r requirements.lock && \
 # Copy application code
 COPY app/ ./app/
 
+# Record what this image ships (F24): each tool's version and checksum, and every
+# Debian package. The base image and `apt-get upgrade` float on purpose, so this
+# record — read back by /api/tools — is what traces a release to its contents.
+COPY tools/build-manifest.py ./tools/
+RUN python3 tools/build-manifest.py docker --output build-manifest.json && rm -rf tools
+
 # Create non-root user and necessary directories
 RUN groupadd -g 1000 amm && \
     useradd -u 1000 -g amm -s /bin/bash -m amm && \

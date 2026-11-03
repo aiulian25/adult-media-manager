@@ -6,8 +6,10 @@ Serves web UI and provides API endpoints for scanning, matching, and renaming ad
 import os
 import re
 import json
+import mimetypes
 import copy
 import asyncio
+import functools
 import threading
 import atexit
 from concurrent.futures import ThreadPoolExecutor
@@ -15,8 +17,16 @@ import subprocess
 import tempfile
 import base64
 import hashlib
+from urllib.parse import urlsplit
+import io
+import sqlite3
+import xml.etree.ElementTree as ET
+from contextlib import closing, contextmanager
+from itertools import chain
 import shutil
+import stat
 from pathlib import Path
+from collections import Counter
 from typing import Optional
 
 import httpx
@@ -30,33 +40,64 @@ from fastapi.responses import (FileResponse, HTMLResponse, Response,
                                StreamingResponse)
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.datastructures import Headers
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, field_validator
 
 from app.core.detector import (
     detect, MediaType, is_video_file, is_subtitle_file,
     VIDEO_EXTENSIONS, SUBTITLE_EXTENSIONS,
 )
 from app.core.matcher import (
-    score_match, find_best_match, match_site, normalize as _perf_normalize,
+    score_match, find_best_match, match_site, match_duration, normalize as _perf_normalize,
     _performer_pair_score, PARTIAL_NAME_SCORE as _PARTIAL_NAME_SCORE,
 )
 from app.core.formatter import (
     apply_template, build_new_path, TEMPLATES, TEMPLATE_VARS, extract_template_vars,
 )
+from app.core.api_guard import ApiGuard, ApiGuardMiddleware, SESSION_COOKIE, SESSION_PATH
+from app.core.path_policy import FORBIDDEN_MESSAGE, is_path_allowed
 from app.core.renamer import (
     execute_rename, execute_rename_with_companions, resolve_collision,
     RenameAction, RenameResult,
+    plan_companions, read_result_identity,
 )
-from app.core.history import RenameHistory, HistoryEntry
-from app.core.catalog import Catalog
-from app.core.tools import ffmpeg_path, ffprobe_path
+from app.core.history import CODE_BUSY, RenameHistory, HistoryEntry
+from app.core.catalog import Catalog, file_generation
+from app.core.dedupe import (
+    CODE_ALREADY_LINKED, CODE_CHANGED, CODE_CHANGED_DURING_VERIFY, CODE_ERROR,
+    CODE_HASH_FAILED, CODE_HASH_MISMATCH, CODE_NOT_FOUND, CODE_NOT_REGULAR_FILE,
+    CODE_NOT_SAME_FILESYSTEM, CODE_OK, FileChangedError, FileIdentity, FileSnapshot,
+    NotRegularFileError, identity_matches, replace_with_hardlink,
+    sha256_of_unchanged_file, snapshot_regular_file,
+)
+from app.core.file_commit import (
+    copy_attributes, create_sibling_temp, flush_to_disk, verify_size,
+)
+from app.core.staging import StagingArea, WORK_FILE_PREFIX, prepare_staging
+from app.core.tools import ffmpeg_path, ffprobe_path, file_sha256, real_binary, tool_version
 from app.core.jobs import JobStore
+from app.core.review_sessions import ReviewSessionStore, RevisionConflict
+from app.core.watchers import WatchStore, poll_root, root_device
+from app.core import backup, metadata_merge, metadata_patch, provider_budget
+from app.core.sidecars import SIDECAR_ACTIONS, ForeignSidecarLink, write_sidecar_file
+from app.core.image_fetcher import REASON_BAD_URL, ImageFetchRefused, fetch_image
+from app.core.operations import (
+    ACTION_COPY, ACTION_DELETE, ACTION_HARDLINK, ACTION_LINK_TO_KEPT, ACTION_METADATA,
+    ACTION_MOVE, ACTION_SYMLINK, OUTCOME_COMPLETED, OUTCOME_METADATA_PENDING, OUTCOME_PENDING,
+    OUTCOME_UNCERTAIN, STATE_COMMITTED, STATE_EMBEDDING, STATE_FAILED, STATE_FINISHED,
+    STATE_INTENDED, STATE_SKIPPED, STATUS_COMPLETE, STATUS_FAILED, AdjustableGate,
+    OperationStore, OperationStoreError, PathBusyError, PathClaims, child_processes,
+    file_identity, settled_outcome,
+)
 from app.core.embedder import (
+    LINKED_FILE_NOTE, merge_mkv_tags_xml,
     validate_embed_mode, ffmpeg_metadata_args, build_mkv_tags_xml, plan_embed,
+    remux_stream_arguments, streams_not_kept, summarize_streams,
+    CONTAINER_ONLY_MODES, FFMPEG_OUT_SUFFIX, container_write_problem,
 )
 from app.api.tpdb import TPDBClient
 from app.api.stashdb import (
     StashDBClient, compute_oshash, compute_phash_ffmpeg, compute_phash_ffmpeg_sync,
+    phash_algorithm,
     PHASH_MATCH_TIMEOUT, _classify_error as _classify_stashdb_error,
 )
 
@@ -172,8 +213,20 @@ def _build_gzip_middleware():
 app.add_middleware(_build_gzip_middleware(), minimum_size=_GZIP_MIN_BYTES,
                    compresslevel=_GZIP_LEVEL)
 
+_api_guard = ApiGuard(
+    token=os.getenv("AMM_API_TOKEN", "").strip(),
+    allowed_hosts=frozenset(
+        name.strip().lower() for name in os.getenv("AMM_ALLOWED_HOSTS", "").split(",")
+        if name.strip()),
+)
+app.add_middleware(ApiGuardMiddleware, guard=_api_guard)
+
 # Serve static files
 STATIC_DIR = Path(__file__).parent / "static"
+# Registered explicitly so every target agrees: the type otherwise depends on the
+# Python version and the host's /etc/mime.types, which the slim Docker image lacks.
+# Unregistered there, the fonts go out as application/octet-stream and get gzipped.
+mimetypes.add_type("font/woff2", ".woff2")
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 
@@ -260,42 +313,28 @@ catalog = Catalog(DATA_DIR / "catalog.db")
 #   • FFmpeg reads the original once and writes at local-disk speed.
 #   • No partial or ghost files ever appear in the user's media library.
 #   • The original is only atomically replaced in the final os.replace() step.
-#   • A container crash leaves stale files here, not in the library;
-#     they are purged on every startup (see loop below).
-# AMM_EMBED_STAGING (optional): override the staging directory — the big win
-# is pointing it at a tmpfs/RAM disk (e.g. docker-compose `tmpfs:`) so the
+#   • A container crash leaves stale files here, not in the library; the next
+#     start reclaims them (see app/core/staging.py for what proves they are ours).
+# AMM_EMBED_STAGING (optional): the directory to stage UNDER — the big win is
+# pointing it at a tmpfs/RAM disk (e.g. docker-compose `tmpfs:`) so the
 # remux writes at memory speed and local disk I/O drops to zero; only the
 # final verified copy-back touches the NAS. Operator-controlled env (same
 # trust level as DATA_DIR itself); falls back to the default on any error.
-_EMBED_STAGING_DIR: Path = DATA_DIR / "embed-tmp"
+_staging_default_base = DATA_DIR / "embed-tmp"
 _staging_override = os.getenv("AMM_EMBED_STAGING", "").strip()
+_staging_area: Optional[StagingArea] = None
 if _staging_override:
     try:
-        _cand = Path(_staging_override)
-        if not _cand.is_absolute():
+        _staging_base = Path(_staging_override)
+        if not _staging_base.is_absolute():
             raise ValueError("AMM_EMBED_STAGING must be an absolute path")
-        _cand.mkdir(parents=True, exist_ok=True)
-        # PROBE, don't assume: mkdir(exist_ok=True) succeeds on an existing
-        # dir we can't actually use (e.g. a root-owned tmpfs mounted 0770
-        # while the app runs as PUID) — which then crashed the purge loop at
-        # import. A real write+list probe catches that here and falls back.
-        _probe_fd, _probe_path = tempfile.mkstemp(prefix=".amm-probe-", dir=_cand)
-        os.close(_probe_fd)
-        os.unlink(_probe_path)
-        list(_cand.iterdir())
-        _EMBED_STAGING_DIR = _cand
-    except Exception as _stage_e:
+        _staging_area = prepare_staging(_staging_base)
+    except (OSError, ValueError) as _stage_e:
         print(f"WARNING: AMM_EMBED_STAGING unusable ({_stage_e}); "
-              f"falling back to {_EMBED_STAGING_DIR}")
-_EMBED_STAGING_DIR.mkdir(parents=True, exist_ok=True)
-try:  # purge crash leftovers — never fatal (a hostile dir must not stop boot)
-    for _f in list(_EMBED_STAGING_DIR.iterdir()):
-        try:
-            _f.unlink(missing_ok=True)
-        except OSError:
-            pass
-except OSError as _purge_e:
-    print(f"WARNING: could not purge embed staging {_EMBED_STAGING_DIR}: {_purge_e}")
+              f"falling back to {_staging_default_base}")
+if _staging_area is None:
+    _staging_area = prepare_staging(_staging_default_base)
+_EMBED_STAGING_DIR: Path = _staging_area.work_dir
 
 # In-memory store for Phase-2 (embed) background jobs.
 # Keyed by job_id (hex uuid4). Each value:
@@ -312,6 +351,202 @@ except OSError as _purge_e:
 _embed_jobs: dict[str, dict] = {}
 EMBED_JOB_TTL = 600  # 10 minutes
 _job_store = JobStore(DATA_DIR / "jobs.db")
+try:
+    _review_store: Optional[ReviewSessionStore] = ReviewSessionStore(DATA_DIR / "review_sessions.db")
+except sqlite3.Error as store_error:
+    print(f"WARNING: review workspace store unavailable, reviews will not be saved: {store_error}")
+    _review_store = None
+try:
+    _watch_store: Optional[WatchStore] = WatchStore(DATA_DIR / "watch.db")
+except sqlite3.Error as store_error:
+    print(f"WARNING: watched-folder store unavailable, folders will not be watched: {store_error}")
+    _watch_store = None
+_pending_job_writes: set[asyncio.Future] = set()
+
+# ─── Durable file operations ────────────────────────────────────────────
+#
+# Every change to media files goes through one protocol: claim the files, record
+# the intent, change them, record the receipt. See app/core/operations.py.
+OPERATION_KIND_RENAME = "rename"
+OPERATION_KIND_MANUAL = "manual"
+OPERATION_KIND_REVERT = "revert"
+OPERATION_KIND_DEDUPE = "dedupe"
+_OPERATION_KINDS_WRITING_METADATA = (OPERATION_KIND_RENAME, OPERATION_KIND_MANUAL)
+_FILE_ACTIONS = (ACTION_MOVE, ACTION_COPY, ACTION_HARDLINK, ACTION_SYMLINK)
+_DEDUPE_ACTIONS = {ACTION_DELETE: "dedupe_delete", ACTION_LINK_TO_KEPT: "dedupe_hardlink"}
+
+PATH_BUSY_MESSAGE = "Another operation is working on this file. Try again when it has finished."
+OPERATION_STORE_MESSAGE = "Could not record this operation, so no files were changed."
+OPERATION_MISMATCH_MESSAGE = "This operation id was already used for a different request."
+OPERATION_INTERRUPTED_MESSAGE = "This operation was interrupted. Check the file before trying again."
+PENDING_ITEM_MESSAGE = "Not started: the operation was interrupted before this file."
+UNCERTAIN_ITEM_MESSAGE = "Interrupted during this file. Check both paths before trying again."
+METADATA_PENDING_MESSAGE = "The file was renamed, but the operation was interrupted before its metadata was written."
+
+_SHUTDOWN_WAIT_SECONDS = 5.0
+_SIDECAR_BACKUP_DIR = DATA_DIR / "sidecar-backups"
+_STATE_BACKUP_DIR = DATA_DIR / "backups"
+
+_path_claims = PathClaims()
+_tracked_tasks: set[asyncio.Task] = set()
+_active_operations: dict[str, asyncio.Future] = {}
+try:
+    _operation_store: Optional[OperationStore] = OperationStore(DATA_DIR / "operations.db")
+except sqlite3.Error as store_error:
+    print(f"WARNING: operation store unavailable, file changes are disabled: {store_error}")
+    _operation_store = None
+
+
+def _operations() -> OperationStore:
+    if _operation_store is None:
+        raise OperationStoreError("operation store unavailable")
+    return _operation_store
+
+
+def _start_tracked(work) -> asyncio.Task:
+    """Run work outside the request, so uvicorn's shutdown does not wait on it and
+    the shutdown handler can stop it."""
+    task = asyncio.create_task(work)
+    _tracked_tasks.add(task)
+    task.add_done_callback(_tracked_tasks.discard)
+    return task
+
+
+def _restore_receipt(kind: str, item: dict) -> None:
+    """A file really changed but the crash came before its history entry."""
+    if kind == OPERATION_KIND_REVERT:
+        reverted = history.mark_reverted(item["entry_id"])
+        entry = history.get_entry(item["entry_id"])
+        if reverted and entry is not None:
+            _reconcile_catalog_after_revert(entry)
+        return
+    if item["action"] in _DEDUPE_ACTIONS:
+        history_action = _DEDUPE_ACTIONS[item["action"]]
+        if history.has_receipt(item["source"], item["target"], history_action):
+            return
+        history.add_entries([(Path(item["source"]), Path(item["target"]), history_action, True)])
+        if item["action"] == ACTION_DELETE:
+            catalog.forget(item["source"])
+        return
+    if item["action"] not in _FILE_ACTIONS or item["state"] not in (STATE_INTENDED, STATE_COMMITTED):
+        return
+    if item["source"] == item["target"]:
+        return
+    if history.has_receipt(item["source"], item["target"], item["action"]):
+        return
+    target = Path(item["target"])
+    history.add_entries([(Path(item["source"]), target, item["action"], True, None,
+                          item["group_id"], read_result_identity(target))])
+    if item["action"] == ACTION_MOVE:
+        catalog.forget(item["source"])
+
+
+def _settle_operation(operation_id: str, kind: str) -> dict[str, int]:
+    """Decide what an unfinished operation did. Reports only: nothing is replayed."""
+    store = _operations()
+    outcomes: dict[int, str] = {}
+    counts: dict[str, int] = {}
+    for item in store.items(operation_id):
+        outcome = settled_outcome(item, kind in _OPERATION_KINDS_WRITING_METADATA)
+        if outcome is None:
+            continue
+        if outcome in (OUTCOME_COMPLETED, OUTCOME_METADATA_PENDING):
+            _restore_receipt(kind, item)
+        outcomes[item["id"]] = outcome
+        counts[outcome] = counts.get(outcome, 0) + 1
+    store.record_outcomes(operation_id, outcomes)
+    return counts
+
+
+def _settle_interrupted_operations() -> None:
+    if _operation_store is None:
+        return
+    for operation in _operation_store.unsettled_operations():
+        counts = _settle_operation(operation["id"], operation["kind"])
+        print(f"INFO: {operation['kind']} operation interrupted by the last stop: {counts}")
+    _operation_store.prune()
+
+
+def _request_digest(request: BaseModel) -> str:
+    payload = request.model_dump(exclude={"operation_id", "embed_job_id"})
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def _stored_outcome(existing: dict, digest: str, interrupted_response) -> dict:
+    """What a retry gets: the original result, never a second run."""
+    if existing["request_digest"] != digest:
+        raise HTTPException(status_code=409, detail=OPERATION_MISMATCH_MESSAGE)
+    if existing["status"] == STATUS_FAILED:
+        raise HTTPException(status_code=existing["http_status"], detail=existing["response"])
+    if existing["response"] is not None:
+        return existing["response"]
+    return interrupted_response(_operations().items(existing["id"]))
+
+
+async def _run_once(operation_id: Optional[str], kind: str, request: BaseModel,
+                    items: list[dict], work, interrupted_response) -> dict:
+    """Run ``work(operation_id, item_ids)`` at most once for this operation id.
+
+    A retry while the original is running waits for it and gets the same answer.
+    """
+    operation_id = operation_id or uuid.uuid4().hex
+    digest = _request_digest(request)
+    while operation_id in _active_operations:
+        await asyncio.shield(_active_operations[operation_id])
+
+    finished = asyncio.get_running_loop().create_future()
+    _active_operations[operation_id] = finished
+    try:
+        try:
+            store = _operations()
+            existing = await asyncio.to_thread(store.find, operation_id)
+            if existing is not None:
+                return _stored_outcome(existing, digest, interrupted_response)
+            item_ids = await asyncio.to_thread(store.begin, operation_id, kind, digest, items)
+        except (OperationStoreError, sqlite3.Error) as error:
+            print(f"WARNING: could not record an operation: {error}")
+            raise HTTPException(status_code=503, detail=OPERATION_STORE_MESSAGE) from error
+        try:
+            response = await work(operation_id, item_ids)
+        except HTTPException as refused:
+            _path_claims.release_operation(operation_id)
+            await asyncio.to_thread(store.finish, operation_id, STATUS_FAILED,
+                                    refused.detail, refused.status_code)
+            raise
+        except Exception:
+            _path_claims.release_operation(operation_id)
+            await asyncio.to_thread(_settle_operation, operation_id, kind)
+            raise
+        await asyncio.to_thread(store.finish, operation_id, STATUS_COMPLETE, response)
+        return response
+    finally:
+        del _active_operations[operation_id]
+        finished.set_result(None)
+
+
+@contextmanager
+def _revert_guard(entry: HistoryEntry):
+    """Claim a revert's files and record its intent. Runs in the revert's thread."""
+    operation_id = uuid.uuid4().hex
+    source = Path(entry.new_path)
+    paths = [source, Path(entry.old_path)] if entry.old_path else [source]
+    if not _path_claims.claim(operation_id, paths):
+        raise PathBusyError(entry.new_path)
+    try:
+        store = _operations()
+        store.begin(operation_id, OPERATION_KIND_REVERT, None, [{
+            "primary": False, "source": entry.new_path, "target": entry.old_path,
+            "action": ACTION_MOVE if entry.action == ACTION_MOVE else ACTION_DELETE,
+            "entry_id": entry.id, "identity": file_identity(source), "state": STATE_INTENDED,
+        }])
+        try:
+            yield
+        except Exception:
+            store.finish(operation_id, STATUS_FAILED)
+            raise
+        store.finish(operation_id, STATUS_COMPLETE)
+    finally:
+        _path_claims.release(operation_id)
 
 # ─── Per-file embed stages ──────────────────────────────────────────────
 #
@@ -341,6 +576,26 @@ _STAGE_NFO = "nfo"              # NFO sidecar + catalog write
 
 _EMBED_STAGES = (_STAGE_WAITING, _STAGE_MUXING, _STAGE_COPYING, _STAGE_TAGGING,
                  _STAGE_REHASHING, _STAGE_POSTER, _STAGE_NFO)
+# When the current stage began (monotonic, never sent): status reports the
+# seconds since as stage_elapsed, so a long hold in one step is visible (F27).
+_STAGE_SINCE = "stage_since"
+
+
+def _set_file_stage(entry: dict, stage: Optional[str]) -> None:
+    entry["stage"] = stage
+    entry[_STAGE_SINCE] = _time.monotonic()
+
+
+def _files_for_status(files: list) -> list:
+    """Queue rows as the client sees them: each with how long it has been in its stage."""
+    now = _time.monotonic()
+    shown = []
+    for entry in files:
+        row = {key: value for key, value in entry.items() if key != _STAGE_SINCE}
+        since = entry.get(_STAGE_SINCE)
+        row["stage_elapsed"] = round(now - since, 1) if entry.get("stage") and since is not None else None
+        shown.append(row)
+    return shown
 
 
 def _job_create(job_id: str, total: int, kind: str = "embed") -> dict:
@@ -394,8 +649,10 @@ def _job_progress(job_id: str, warning: Optional[dict] = None) -> None:
     except RuntimeError:
         loop = None            # called from a sync context — persist inline
     if loop is not None:
-        loop.run_in_executor(None, _job_store.progress, job_id,
-                             done_snapshot, warn_snapshot)
+        write = loop.run_in_executor(None, _job_store.progress, job_id,
+                                     done_snapshot, warn_snapshot)
+        _pending_job_writes.add(write)
+        write.add_done_callback(_pending_job_writes.discard)
     else:
         _job_store.progress(job_id, done_snapshot, warn_snapshot)
 
@@ -618,13 +875,32 @@ def _effective_key(env_var: str, settings_key: str) -> tuple[str | None, str | N
     return None, None
 
 
+_PROVIDERS = ("tpdb", "stashdb")
+_PROVIDER_KEYS = {"tpdb": ("TPDB_API_KEY", "tpdb_api_key"), "stashdb": ("STASHDB_API_KEY", "stashdb_api_key")}
+
+
+def _effective_provider_concurrency(provider: str) -> int:
+    """Requests `provider` may have in flight at once, across every match run (R18)."""
+    saved = _load_settings().get("provider_concurrency")
+    raw = saved.get(provider) if isinstance(saved, dict) else None
+    if not isinstance(raw, int) or isinstance(raw, bool):
+        return provider_budget.DEFAULT_LIMIT
+    return max(provider_budget.LIMIT_MIN, min(provider_budget.LIMIT_MAX, raw))
+
+
+def _provider_limits() -> dict[str, int]:
+    return {provider: _effective_provider_concurrency(provider) for provider in _PROVIDERS}
+
+
 def _init_tpdb() -> "TPDBClient | None":
     key, _ = _effective_key("TPDB_API_KEY", "tpdb_api_key")
     if not key:
         print("WARNING: TPDB API key not configured. Set TPDB_API_KEY or use the Settings UI.")
         return None
     try:
-        return TPDBClient(api_key=key)
+        client = TPDBClient(api_key=key)
+        client.budget.set_limit(_effective_provider_concurrency("tpdb"))
+        return client
     except Exception as e:
         print(f"WARNING: TPDB client init failed: {e}")
         return None
@@ -636,7 +912,9 @@ def _init_stashdb() -> "StashDBClient | None":
         print("INFO: StashDB API key not configured. Set STASHDB_API_KEY or use the Settings UI.")
         return None
     try:
-        return StashDBClient(api_key=key)
+        client = StashDBClient(api_key=key)
+        client.budget.set_limit(_effective_provider_concurrency("stashdb"))
+        return client
     except Exception as e:
         print(f"WARNING: StashDB client init failed: {e}")
         return None
@@ -673,21 +951,24 @@ for _r in os.getenv("AMM_EXTRA_ROOTS", "").split(":"):
     if _r and _r != "/":           # safety: never allow bare root
         _extra_roots.add(Path(_r))
 ALLOWED_ROOTS: frozenset[Path] = frozenset(_default_roots | _extra_roots)
+_state_dir: Path = DATA_DIR.resolve()
+_protected_state_trees: tuple[Path, ...] = (
+    _state_dir / "embed-tmp",
+    _state_dir / "thumbnails",
+    _STATE_BACKUP_DIR.resolve(),
+    _EMBED_STAGING_DIR.resolve().parent,
+)
 
 
 def _is_allowed_path(p: Path) -> bool:
-    """Return True only when *p* is inside one of the ALLOWED_ROOTS.
+    """Whether a route may touch *p* (see app/core/path_policy.py).
 
     Native mode (AMM_NATIVE=1) skips the allowlist — the user is browsing
-    their own machine, so any absolute path is valid.
+    their own machine, so any absolute path is valid outside AMM's own state.
     """
-    if _AMM_NATIVE:
-        return p.resolve().is_absolute()
-    rp = p.resolve()
-    return any(
-        rp == root or str(rp).startswith(str(root) + "/")
-        for root in ALLOWED_ROOTS
-    )
+    return is_path_allowed(
+        p, roots=ALLOWED_ROOTS, unrestricted=_AMM_NATIVE, state_dir=_state_dir,
+        protected_trees=_protected_state_trees)
 
 
 # ── Update notifier (F17) ────────────────────────────────────────────────────
@@ -794,11 +1075,43 @@ async def _force_update_refresh() -> str:
     return "ok" if release is not None else "unreachable"
 
 
+_BACKEND_OPTIONS_FILE = Path(__file__).parent / "backend-options.json"
+_SECRET_SHOWN_AS = "set"
+
+
+def _report_environment_settings() -> None:
+    """Say which settings came from the environment, so an option that never
+    reached the app is noticed (F19). Secrets are named, never shown."""
+    options = json.loads(_BACKEND_OPTIONS_FILE.read_text(encoding="utf-8"))["options"]
+    given = [(option, os.getenv(option["name"], "").strip()) for option in options]
+    shown = [f"{option['name']}={_SECRET_SHOWN_AS if option['secret'] else value}"
+             for option, value in given if value]
+    print(f"INFO: settings from the environment: {', '.join(shown) or 'none'}")
+
+
+@app.on_event("startup")
+async def _start_watching_folders():
+    """R02: poll watched folders in the background until shutdown. Not one of the
+    _tracked_tasks: those are work that must finish, and this never does."""
+    global _watch_task
+    if _watch_store is not None:
+        _watch_task = asyncio.create_task(_watch_loop())
+
+
+@app.on_event("startup")
+async def _startup_access_notice():
+    _report_environment_settings()
+    if not _AMM_NATIVE and not _api_guard.token:
+        print("NOTICE: AMM_API_TOKEN is not set, so anyone who can reach this port can use "
+              "the API and move files in your media directories. Keep the port private or "
+              "set a token (see DEPLOYMENT.md).")
+
+
 @app.on_event("startup")
 async def _startup_single_worker_check():
     """
     AMM keeps match sessions (_match_sessions), embed-job progress
-    (_embed_jobs) and the embed concurrency semaphore (_embed_sem) in
+    (_embed_jobs) and the embed concurrency gate (_embed_gate) in
     PROCESS-LOCAL memory.  None of it can be shared across worker processes, so
     the app MUST run with a single worker: with >1 worker the SSE match stream
     and the embed-status poller would reach a different process than the one
@@ -824,6 +1137,10 @@ async def _startup_single_worker_check():
         _job_store.prune(EMBED_JOB_TTL)
     except Exception as e:
         print(f"WARNING: job store startup maintenance failed: {e}")
+    try:
+        await asyncio.to_thread(_settle_interrupted_operations)
+    except (sqlite3.Error, OSError) as e:
+        print(f"WARNING: could not settle interrupted operations: {e}")
 
     # Thumbnail garbage collection (roadmap-2 F1): extract-thumbnails writes six
     # JPEGs per Manual-Edit open and nothing ever deleted them. Age-prune dirs
@@ -873,11 +1190,26 @@ async def _startup_single_worker_check():
 @app.on_event("shutdown")
 async def shutdown():
     """Cleanup on shutdown."""
+    # Kill first so each embed stops at its own failure path and removes its own
+    # partial files, then cancel whatever is still waiting.
+    child_processes.stop()
+    if _watch_task is not None:
+        _watch_task.cancel()
+    for task in list(_tracked_tasks):
+        task.cancel()
+    unfinished = {*_tracked_tasks, *_pending_job_writes}
+    if unfinished:
+        await asyncio.wait(unfinished, timeout=_SHUTDOWN_WAIT_SECONDS)
+    try:
+        await child_processes.reap(_SHUTDOWN_WAIT_SECONDS)
+    except asyncio.TimeoutError:
+        print("WARNING: a child process did not exit after being killed.")
     # Persist any deferred match-cache rekey before the process goes away. This
     # is the reliable path (uvicorn runs it on SIGTERM, i.e. `docker stop`);
     # the atexit hook below is the belt-and-braces for other exit routes.
     try:
         await asyncio.to_thread(_match_cache_store.flush)
+        await asyncio.to_thread(_field_store.flush)
     except Exception as e:
         print(f"WARNING: match-cache flush on shutdown failed: {e}")
     if tpdb:
@@ -931,13 +1263,19 @@ class ScanRequest(BaseModel):
     @field_validator("path")
     @classmethod
     def validate_path(cls, v: str) -> str:
-        # Comma-separated file list — validate each part individually
+        # Comma-separated file list — validate each part individually. The
+        # allowlist comes first so a refusal can't reveal what exists elsewhere.
         if ',' in v:
             parts = [p.strip() for p in v.split(',') if p.strip()]
-            missing = [p for p in parts if not Path(p).expanduser().exists()]
-            if missing and len(missing) == len(parts):
+            allowed = [p for p in parts if _is_allowed_path(Path(p).expanduser())]
+            if not allowed:
+                raise ValueError(FORBIDDEN_MESSAGE)
+            missing = [p for p in allowed if not Path(p).expanduser().exists()]
+            if len(missing) == len(allowed):
                 raise ValueError(f"None of the provided paths exist")
-            return v
+            return ",".join(allowed)
+        if not _is_allowed_path(Path(v).expanduser()):
+            raise ValueError(FORBIDDEN_MESSAGE)
         p = Path(v).expanduser().resolve()
         if not p.exists():
             raise ValueError(f"Path does not exist: {v}")
@@ -952,6 +1290,17 @@ class MatchRequest(BaseModel):
     # When True, ignore the persistent match cache and re-query the API (D3).
     # The fresh results still update the cache.
     refresh: bool = False
+
+    @field_validator("files")
+    @classmethod
+    def validate_file_paths(cls, files: list[dict]) -> list[dict]:
+        # Matching hashes the file at this path and sends the hash to a provider,
+        # so a forbidden path must fail before any of that starts.
+        for file in files:
+            path = file.get("path")
+            if path and not _is_allowed_path(Path(str(path))):
+                raise ValueError(FORBIDDEN_MESSAGE)
+        return files
 
 
 # Metadata write modes (Phase 2 of a rename, and manual save). The mode names are
@@ -991,6 +1340,22 @@ def _mkvpropedit_path() -> Optional[str]:
     return shutil.which("mkvpropedit")
 
 
+_MKV_TOOL_TIMEOUT_S = 300
+_MKVTOOLNIX_OK_EXIT_CODES = (0, 1)   # 1 = warnings, but the work was done
+
+
+def _mkvextract_path() -> Optional[str]:
+    """Resolve mkvextract, which reads a file's tags so an edit can merge with them.
+
+    Same rule as _mkvpropedit_path. Without it the in-place editor can't be used
+    safely, so the planner sends MKV files to the remux, which already merges.
+    """
+    override = os.getenv("AMM_MKVEXTRACT", "").strip()
+    if override:
+        return override if Path(override).exists() else None
+    return shutil.which("mkvextract")
+
+
 def _atomicparsley_path() -> Optional[str]:
     """Resolve the AtomicParsley binary (MP4/M4V/MOV in-place tagging).
 
@@ -1004,6 +1369,9 @@ def _atomicparsley_path() -> Optional[str]:
     return shutil.which("AtomicParsley") or shutil.which("atomicparsley")
 
 
+OPERATION_ID_PATTERN = r"^[A-Za-z0-9_-]{8,128}$"
+
+
 class RenameRequest(BaseModel):
     operations: list[dict]
     action: str = "test"
@@ -1013,6 +1381,9 @@ class RenameRequest(BaseModel):
     # then counts the whole batch ("7 of 23") instead of resetting to the last
     # chunk's size ("0 of 5"). None/unknown/foreign ids simply start a new job.
     embed_job_id: Optional[str] = None
+    # Stable across retries of the same request, so a lost response never runs it
+    # twice. Scripted callers may leave it out and get no retry protection.
+    operation_id: Optional[str] = Field(default=None, pattern=OPERATION_ID_PATTERN)
     # Collision policy (F1): what to do when a target path already exists (on
     # disk, or claimed earlier in this batch). suffix = auto-number " (N)".
     on_conflict: str = "suffix"
@@ -1049,7 +1420,21 @@ class RenameRequest(BaseModel):
         return _validate_embed_mode(v)
 
 
+class FieldChoice(BaseModel):
+    """Where one field's value comes from, and whether it stays put on a re-match (R05)."""
+    source: str
+    locked: bool = False
+
+    @field_validator("source")
+    @classmethod
+    def known_source(cls, value: str) -> str:
+        if value not in metadata_merge.CHOICE_SOURCES:
+            raise ValueError(f"source must be one of {', '.join(metadata_merge.CHOICE_SOURCES)}")
+        return value
+
+
 class ManualMetadataRequest(BaseModel):
+    operation_id: Optional[str] = Field(default=None, pattern=OPERATION_ID_PATTERN)
     file_path: str
     title: str
     site: Optional[str] = None
@@ -1075,6 +1460,27 @@ class ManualMetadataRequest(BaseModel):
     template: Optional[str] = None
     flat: bool = False
     on_conflict: str = "suffix"
+    # R05: per-field choices from the editor's "Sources and changes", and what
+    # each provider said. None = this client does not manage choices (older
+    # pages, scripts): the file's recorded choices stay exactly as they are.
+    field_choices: Optional[dict[str, FieldChoice]] = None
+    sources: dict[str, dict] = {}
+
+    @field_validator("field_choices")
+    @classmethod
+    def mergeable_fields(cls, value):
+        unknown = set(value or {}) - set(metadata_merge.MERGEABLE_FIELDS)
+        if unknown:
+            raise ValueError(f"fields cannot be chosen per source: {', '.join(sorted(unknown))}")
+        return value
+
+    @field_validator("sources")
+    @classmethod
+    def provider_sources(cls, value):
+        unknown = set(value) - set(metadata_merge.PROVIDER_SOURCES)
+        if unknown:
+            raise ValueError(f"unknown sources: {', '.join(sorted(unknown))}")
+        return value
 
     @field_validator("embed_mode")
     @classmethod
@@ -1174,7 +1580,7 @@ def _parse_nfo(nfo_path: Path) -> dict | None:
 # degrades gracefully to the previous behaviour when duration is absent. This is
 # a config/env concern, so it lives here rather than in core scoring logic, and
 # behaves identically on Docker/deb/AppImage.
-_SCAN_PROBE_DURATION: bool = os.getenv("AMM_SCAN_PROBE_DURATION", "1") == "1"
+_SCAN_PROBE_DURATION: bool = (os.getenv("AMM_SCAN_PROBE_DURATION") or "1").strip() == "1"
 
 # Compute a perceptual hash (pHash) for each scanned video and store it in the
 # catalog so duplicate detection can catch *re-encodes* — the same scene at a
@@ -1204,7 +1610,8 @@ _SCAN_WORKERS: int = max(1, min(16, int(os.getenv("AMM_SCAN_WORKERS", "8") or 8)
 # some users want the server itself to make no outbound image requests). The
 # manual-edit poster path never touches the network — it copies the locally
 # generated thumbnail — so it is unaffected by this flag.
-_FETCH_POSTERS: bool = os.getenv("AMM_FETCH_POSTERS", "1") == "1"
+# Empty means unset, as Compose passes an unset .env value (F19).
+_FETCH_POSTERS: bool = (os.getenv("AMM_FETCH_POSTERS") or "1").strip() == "1"
 
 
 def _probe_duration_seconds(path: Path) -> Optional[float]:
@@ -1257,6 +1664,19 @@ def _natural_key(name: str) -> list:
             for tok in _NAT_SPLIT_RE.split(name) if tok]
 
 
+def _within_policy(paths: list[Path]) -> list[Path]:
+    """Drop discovered entries the path policy forbids.
+
+    A walk starting inside a root can only leave it through a symlink, or wander
+    into AMM's own data directory, so only those pay for a full path resolution.
+    That keeps this cheap on a large NAS scan.
+    """
+    state_prefix = f"{_state_dir}/"
+    return [path for path in paths
+            if not (path.is_symlink() or str(path).startswith(state_prefix))
+            or _is_allowed_path(path)]
+
+
 def _resolve_scan_paths_req(req: "ScanRequest") -> tuple[list[Path], Optional[str]]:
     """Resolve a scan request into a candidate file list, honouring ``recursive``.
 
@@ -1284,7 +1704,7 @@ def _resolve_scan_paths_req(req: "ScanRequest") -> tuple[list[Path], Optional[st
                     continue
             else:
                 out.append(p)
-        return out, None
+        return _within_policy(out), None
     base = Path(req.path)
     if base.is_file():
         return [base], None
@@ -1294,7 +1714,7 @@ def _resolve_scan_paths_req(req: "ScanRequest") -> tuple[list[Path], Optional[st
                      else sorted(base.iterdir(), key=lambda q: _natural_key(str(q))))
         except (OSError, PermissionError) as e:
             return [], f"Cannot access directory: {e}"
-        return paths, None
+        return _within_policy(paths), None
     return [], f"Path not found: {req.path}"
 
 
@@ -1348,20 +1768,22 @@ def _build_file_entry(p: Path, known_sites: Optional[set] = None,
     nfo_meta = _parse_nfo(nfo_path) if nfo_path.is_file() else None
 
     try:
-        file_size = p.stat().st_size
+        generation = file_generation(p.stat())
     except (OSError, PermissionError):
         return None
+    file_size = generation["size"]
 
     duration_seconds = None
     oshash = None
     phash = None
     if is_video_file(p):
         oshash = compute_oshash(p)
-        # Reuse the duration the catalog already holds when the file's bytes
-        # are unchanged; only probe when it is new, resized, or unknown.
+        # Reuse the duration the catalog already holds only for this exact version
+        # of the file (F12): a replacement can have the same size.
         cached = (known or {}).get(str(p))
-        if cached and cached[0] == file_size:
-            duration_seconds = cached[1]
+        if cached and cached["oshash"] == oshash and all(
+                cached[field] == value for field, value in generation.items()):
+            duration_seconds = cached["duration"]
         elif _SCAN_PROBE_DURATION:
             duration_seconds = _probe_duration_seconds(p)
         # pHash (opt-in via AMM_SCAN_PHASH) — enables near-duplicate detection of
@@ -1373,8 +1795,14 @@ def _build_file_entry(p: Path, known_sites: Optional[set] = None,
         "path":             str(p),
         "filename":         p.name,
         "size":             file_size,
+        # Which version of the file this entry describes (F12). Sent back with a
+        # rename, so a file replaced since the scan is caught before it moves.
+        "modified_ns":      generation["modified_ns"],
+        "inode":            generation["inode"],
+        "device":           generation["device"],
         "oshash":           oshash,
         "phash":            phash,
+        "phash_algorithm":  phash_algorithm() if phash else None,
         "duration_seconds": duration_seconds,
         "media_type":       det.media_type.value,
         "clean_name":       det.clean_name,
@@ -1417,6 +1845,14 @@ def _annotate_catalog_states(files: list[dict]) -> None:
         for f in files:
             st = states.get(f["path"])
             if not st:
+                continue
+            # A match or confirmation made for different content no longer
+            # applies to these bytes (F12). It stays in the catalog as history.
+            if st["content_changed"]:
+                f["content_changed"] = True
+                f["user_confirmed"] = False
+                f["canonical_scene_id"] = None
+                f["catalog_organized"] = False
                 continue
             f["user_confirmed"] = st["user_confirmed"]
             f["canonical_scene_id"] = st["canonical_scene_id"]
@@ -1505,6 +1941,9 @@ async def create_scan_session(req: ScanRequest):
     return {"session_id": session_id}
 
 
+_SCAN_STAGE_LISTING = "listing"
+
+
 @app.get("/api/scan-stream")
 async def scan_stream(request: Request, session_id: str = Query(...)):
     """
@@ -1512,6 +1951,8 @@ async def scan_stream(request: Request, session_id: str = Query(...)):
     incrementally and the user can STOP at any time (closing the EventSource).
 
     Events:
+      event: stage     data: {"stage": "listing"}   (folders are being listed;
+                       nothing can be reported until that finishes)
       event: progress  data: {"done": N, "total": M, "filename": "..."}
       event: result    data: {"file": {…file_entry…}}
       event: error     data: {"detail": "..."}                  (path errors)
@@ -1530,13 +1971,16 @@ async def scan_stream(request: Request, session_id: str = Query(...)):
     req: ScanRequest = session["body"]
 
     async def _event_stream():
-        # Resolve the candidate file list (blocking rglob/iterdir → thread).
+        # Resolve the candidate file list (blocking rglob/iterdir → thread). On a
+        # large library this alone takes a while; say so instead of looking idle.
+        yield f"event: stage\ndata: {json.dumps({'stage': _SCAN_STAGE_LISTING})}\n\n"
         paths, error = await asyncio.to_thread(_resolve_scan_paths_req, req)
         if error:
             yield f"event: error\ndata: {json.dumps({'detail': error})}\n\n"
             return
 
         total = len(paths)
+        yield f"event: progress\ndata: {json.dumps({'done': 0, 'total': total, 'filename': ''})}\n\n"
         scanned = 0
         stopped = False
         # Why files were skipped, for the "K skipped" summary (F9). Directories
@@ -1807,10 +2251,16 @@ async def catalog_embed_log(path: str = Query(..., min_length=1, max_length=4096
     return {"entries": await asyncio.to_thread(catalog.embed_log_for, str(p), limit)}
 
 
+_duplicate_analysis_lock = asyncio.Lock()
+
+
 @app.get("/api/catalog/duplicates")
 async def catalog_duplicates():
-    """Groups of files sharing a content fingerprint (same oshash, ≥2 copies)."""
-    return {"groups": catalog.find_duplicates()}
+    """Duplicate groups, and whether the search covered the whole library (F21).
+    Runs in a worker thread, one analysis at a time, so other requests are
+    answered meanwhile and repeated clicks queue instead of piling up."""
+    async with _duplicate_analysis_lock:
+        return await asyncio.to_thread(catalog.find_duplicates)
 
 
 class ResolveDuplicatesRequest(BaseModel):
@@ -1838,8 +2288,43 @@ class ResolveDuplicatesRequest(BaseModel):
         return v
 
 
+def _verify_duplicate_candidate(path: Path, keep: FileSnapshot, keep_digest: str,
+                                mode: str) -> tuple[Optional[FileSnapshot], Optional[str]]:
+    """Prove ``path`` equals the kept file. Returns (snapshot, None) or (None, code)."""
+    if not path.is_file():
+        return None, CODE_NOT_FOUND
+    try:
+        snapshot = snapshot_regular_file(path)
+        same_data = snapshot.identity.data_key == keep.identity.data_key
+        if not same_data and snapshot.identity.size != keep.identity.size:
+            return None, CODE_HASH_MISMATCH
+        if not same_data and (
+                sha256_of_unchanged_file(path, snapshot.identity) != keep_digest):
+            return None, CODE_HASH_MISMATCH
+    except NotRegularFileError:
+        return None, CODE_NOT_REGULAR_FILE
+    except FileChangedError:
+        return None, CODE_CHANGED_DURING_VERIFY
+    except OSError:
+        return None, CODE_HASH_FAILED
+    if mode == "hardlink" and snapshot.identity.device != keep.identity.device:
+        return None, CODE_NOT_SAME_FILESYSTEM
+    return snapshot, None
+
+
 @app.post("/api/catalog/resolve-duplicates")
 async def resolve_duplicates(req: ResolveDuplicatesRequest):
+    """Hold every file of the group for as long as it is being resolved."""
+    owner = uuid.uuid4().hex
+    if not _path_claims.claim(owner, [Path(req.keep), *map(Path, req.remove)]):
+        raise HTTPException(status_code=409, detail={"code": CODE_BUSY})
+    try:
+        return await _resolve_duplicates_claimed(req, owner)
+    finally:
+        _path_claims.release(owner)
+
+
+async def _resolve_duplicates_claimed(req: ResolveDuplicatesRequest, operation_id: str) -> dict:
     """Resolve a duplicate group: keep one copy, delete or hardlink the rest (F16).
 
     AMM's first file-DELETING endpoint, so verification is a separate phase
@@ -1847,13 +2332,19 @@ async def resolve_duplicates(req: ResolveDuplicatesRequest):
       • every path must pass the allowed-roots check;
       • `keep` is compared to each `remove` by resolved path (a string check
         wouldn't stop symlink/`..` aliases from deleting the kept copy);
-      • every `remove`'s oshash is recomputed NOW and must equal `keep`'s —
-        any mismatch 409s with per-file detail and nothing is touched;
+      • every `remove` must be a regular file of the same size whose full
+        SHA-256 equals `keep`'s. The catalog's OSHash only samples the head and
+        tail, so it nominates candidates and proves nothing. Any mismatch 409s
+        with per-file detail and nothing is touched;
       • hardlink mode additionally requires same-filesystem (st_dev), and the
-        swap is atomic (link to tmp → os.replace) so no path ever disappears.
+        swap is atomic (link to tmp → os.replace) so no path ever disappears;
+      • both files must still be the verified objects at commit, or that file
+        reports `changed` and stays as it is.
     Each affected file gets a `dedupe_<mode>` history entry (non-revertible by
     construction — the action is outside REVERTIBLE_ACTIONS; delete is honest
-    about being final). Deletes are dropped from the catalog.
+    about being final). Deletes are dropped from the catalog. `freed_bytes`
+    counts only data whose last link went away, so a file that is hardlinked to
+    the kept copy or to anything outside this request reclaims nothing.
     """
     keep_path = Path(req.keep)
     remove_paths = [Path(p) for p in req.remove]
@@ -1871,60 +2362,91 @@ async def resolve_duplicates(req: ResolveDuplicatesRequest):
             raise HTTPException(status_code=400,
                                 detail="A file to remove is the same file as the one to keep")
 
-    keep_oshash = await asyncio.to_thread(compute_oshash, keep_path)
-    if not keep_oshash:
-        raise HTTPException(status_code=409,
-                            detail={"code": "hash_failed", "path": str(keep_path)})
-    keep_stat = keep_path.stat()
+    try:
+        keep = await asyncio.to_thread(snapshot_regular_file, keep_path)
+        if keep.identity.size == 0:
+            raise HTTPException(status_code=409, detail={
+                "code": CODE_HASH_FAILED, "path": str(keep_path)})
+        keep_digest = await asyncio.to_thread(
+            sha256_of_unchanged_file, keep_path, keep.identity)
+    except NotRegularFileError:
+        raise HTTPException(status_code=409, detail={
+            "code": CODE_NOT_REGULAR_FILE, "path": str(keep_path)})
+    except FileChangedError:
+        raise HTTPException(status_code=409, detail={
+            "code": CODE_CHANGED_DURING_VERIFY, "path": str(keep_path)})
+    except OSError:
+        raise HTTPException(status_code=409, detail={
+            "code": CODE_HASH_FAILED, "path": str(keep_path)})
 
+    verified: dict[Path, FileSnapshot] = {}
     problems: list[dict] = []
     for p in remove_paths:
-        if not p.is_file():
-            problems.append({"path": str(p), "code": "not_found"})
+        snapshot, code = await asyncio.to_thread(
+            _verify_duplicate_candidate, p, keep, keep_digest, req.mode)
+        if code:
+            problems.append({"path": str(p), "code": code})
             continue
-        oshash = await asyncio.to_thread(compute_oshash, p)
-        if oshash != keep_oshash:
-            problems.append({"path": str(p), "code": "hash_mismatch"})
-            continue
-        if req.mode == "hardlink" and p.stat().st_dev != keep_stat.st_dev:
-            problems.append({"path": str(p), "code": "not_same_fs"})
+        verified[p] = snapshot
     if problems:
         raise HTTPException(status_code=409, detail={
             "code": problems[0]["code"], "files": problems,
         })
 
     # ── Phase 2: execute (per-file best effort, everything logged) ──────────
+    try:
+        store = _operations()
+        await asyncio.to_thread(store.begin, operation_id, OPERATION_KIND_DEDUPE, None, [
+            {"primary": False, "source": str(p), "target": str(keep_path),
+             "action": ACTION_DELETE if req.mode == "delete" else ACTION_LINK_TO_KEPT,
+             "state": STATE_INTENDED}
+            for p in remove_paths])
+    except OperationStoreError as error:
+        print(f"WARNING: could not record a duplicate resolution: {error}")
+        raise HTTPException(status_code=503, detail=OPERATION_STORE_MESSAGE) from error
     results: list[dict] = []
     history_batch: list[tuple] = []
     freed = 0
+    links_gone: dict[tuple[int, int], int] = {}
     for p in remove_paths:
+        snapshot = verified[p]
+        shares_keep_data = snapshot.identity.data_key == keep.identity.data_key
         try:
-            size = p.stat().st_size
+            unchanged = (identity_matches(keep_path, keep.identity)
+                         and identity_matches(p, snapshot.identity))
+            if req.mode == "hardlink" and unchanged and shares_keep_data:
+                results.append({"path": str(p), "ok": True, "code": CODE_ALREADY_LINKED})
+                continue
+            if req.mode == "hardlink" and unchanged:
+                unchanged = replace_with_hardlink(
+                    keep_path, p, keep.identity, snapshot.identity)
+            if not unchanged:
+                results.append({"path": str(p), "ok": False, "code": CODE_CHANGED})
+                history_batch.append((p, keep_path, f"dedupe_{req.mode}", False,
+                                      "File changed after verification; left untouched"))
+                continue
             if req.mode == "delete":
+                # ponytail: POSIX has no unlink-if-inode, so a swap in the instant
+                # after the check above still loses. R09 quarantine closes this.
                 p.unlink()
                 try:
                     catalog.forget(str(p))
                 except Exception as e:
                     print(f"WARNING: catalog forget after dedupe failed: {e}")
-                freed += size
-            else:
-                st = p.stat()
-                if st.st_dev == keep_stat.st_dev and st.st_ino == keep_stat.st_ino:
-                    results.append({"path": str(p), "ok": True, "code": "already_linked"})
-                    continue
-                tmp = p.with_suffix(p.suffix + ".amm_ln")
-                os.link(keep_path, tmp)
-                os.replace(tmp, p)
-                freed += size
-            results.append({"path": str(p), "ok": True, "code": "ok"})
+            data_key = snapshot.identity.data_key
+            links_gone[data_key] = links_gone.get(data_key, 0) + 1
+            if not shares_keep_data and links_gone[data_key] == snapshot.link_count:
+                freed += snapshot.identity.size
+            results.append({"path": str(p), "ok": True, "code": CODE_OK})
             history_batch.append((p, keep_path, f"dedupe_{req.mode}", True))
         except Exception as e:
-            results.append({"path": str(p), "ok": False, "code": "error"})
+            results.append({"path": str(p), "ok": False, "code": CODE_ERROR})
             history_batch.append((p, keep_path, f"dedupe_{req.mode}", False, str(e)))
             print(f"WARNING: dedupe {req.mode} failed for {p}: {e}")
 
     if history_batch:
         history.add_entries(history_batch)
+    await asyncio.to_thread(store.finish, operation_id, STATUS_COMPLETE)
 
     return {
         "success": all(r["ok"] for r in results),
@@ -2031,7 +2553,7 @@ async def stashdb_scene_lookup(req: StashDBLookupRequest):
         # do. Raw exception text stays server-side — it can echo GraphQL
         # internals and belongs in the log, not the client.
         kind = _classify_stashdb_error(exc)
-        print(f"StashDB scene lookup error ({kind}): {exc}")
+        print(f"StashDB scene lookup error ({kind}): {provider_budget.describe(exc)}")
         raise HTTPException(status_code=502, detail={"code": kind})
 
     if scene is None:
@@ -2169,20 +2691,22 @@ def _dedup_alternatives(results: list[dict], best: dict) -> list[dict]:
 
 def _cheap_phash(file_data: dict, file_path: Path) -> Optional[str]:
     """F3: resolve a pHash without running ffmpeg — request payload, then
-    catalog row. A hash is reused only when the byte size it was computed at
-    still equals the file on disk (bytes changed → hash invalid), and only in
-    wire format (16 lowercase hex) — the payload crosses the API boundary, so
-    it must never reach StashDB unvalidated."""
+    catalog row. A hash is reused only when it was made by the current algorithm
+    from this exact version of the file (F12), and only in wire format (16
+    lowercase hex) — the payload crosses the API boundary, so it must never reach
+    StashDB unvalidated."""
     try:
-        st_size = file_path.stat().st_size
+        generation = file_generation(file_path.stat())
     except OSError:
         return None
+    algorithm = phash_algorithm()
     claimed = file_data.get("phash")
     if (isinstance(claimed, str)
             and re.fullmatch(r"[0-9a-f]{16}", claimed)
-            and file_data.get("size") == st_size):
+            and file_data.get("phash_algorithm") == algorithm
+            and all(file_data.get(field) == value for field, value in generation.items())):
         return claimed
-    phash = catalog.get_phash(str(file_path), size=st_size)
+    phash = catalog.get_phash(str(file_path), generation, algorithm)
     if phash is not None and not re.fullmatch(r"[0-9a-f]{16}", phash):
         return None
     return phash
@@ -2190,18 +2714,25 @@ def _cheap_phash(file_data: dict, file_path: Path) -> Optional[str]:
 
 # One StashDB fingerprint request can carry many files (F4).
 _FP_BATCH_SIZE = 40
+# The match stream gives up when nothing arrives for this long. A pHash decode is
+# the slowest single step, so the wait outlasts its own limit (F14), and a
+# decode that starts announces itself, which restarts the wait.
+_SSE_TIMEOUT_MARGIN_S = 30
+_SSE_RESULT_TIMEOUT_S = PHASH_MATCH_TIMEOUT + _SSE_TIMEOUT_MARGIN_S
+_SSE_STAGE = "stage"
 
 
-async def _prefetch_stashdb_fingerprints(files: list[dict], refresh: bool) -> dict[int, list]:
+async def _prefetch_stashdb_fingerprints(files: list[dict], refresh: bool) -> dict[int, dict]:
     """F4: resolve the fingerprint tier for a whole match run in ⌈pending/40⌉
     round-trips instead of one per file.
 
     Only cheaply-known fingerprints enter the batch (scan payload / catalog —
     never live pHash computation); cache-hit files are skipped entirely (they
-    never reach the network). Returns {file_index: [StashDBScene, ...]} — an
-    EMPTY list is an authoritative miss (per-file skips straight to text
-    search). On a batch transport error the affected files are simply absent,
-    so they keep today's per-file path and accuracy never degrades.
+    never reach the network). Returns ``{file_index: {"scenes": [...],
+    "searched": {algorithms}}}``: what was found and which fingerprints were
+    actually asked about, so a miss on the OSHash alone still leaves the pHash
+    to try (F14). A file the batch didn't answer — transport error, or a
+    response short of it — is absent and keeps the full per-file path.
     """
     if not stashdb:
         return {}
@@ -2209,7 +2740,7 @@ async def _prefetch_stashdb_fingerprints(files: list[dict], refresh: bool) -> di
     for i, f in enumerate(files):
         try:
             oshash = f.get("oshash")
-            if not refresh and oshash and _match_cache_lookup(oshash, f):
+            if not refresh and oshash and _match_cache_lookup(oshash, f, "stashdb"):
                 continue
             p = Path(f.get("path", ""))
             if not p.is_file():
@@ -2228,39 +2759,85 @@ async def _prefetch_stashdb_fingerprints(files: list[dict], refresh: bool) -> di
                 pending.append((i, group))
         except Exception as exc:
             print(f"WARNING: fingerprint prefetch skipped {f.get('filename', '?')}: {exc!r}")
-    out: dict[int, list] = {}
+    out: dict[int, dict] = {}
     for start in range(0, len(pending), _FP_BATCH_SIZE):
         chunk = pending[start:start + _FP_BATCH_SIZE]
         res = await stashdb.find_by_fingerprints_batch([g for _, g in chunk])
         if res is None:
             continue   # transport error → these files use the per-file path
-        for (idx, _), scenes in zip(chunk, res):
-            out[idx] = scenes
+        for (idx, group), scenes in zip(chunk, res):
+            if scenes is None:
+                continue   # not answered: not a miss
+            out[idx] = {"scenes": scenes,
+                        "searched": {fingerprint["algorithm"] for fingerprint in group}}
     return out
 
 
+# A fingerprint hit says the provider has a scene sharing this file's hash. It
+# is not a calibrated probability and never proves byte identity (F15).
+_FINGERPRINT_FLOOR = 90.0            # shown for a single hit that nothing contradicts
+_DETAILS_CONFLICT_COVERAGE = 0.5     # enough comparable fields to judge them...
+_DETAILS_CONFLICT_AGREEMENT = 0.5    # ...and they mostly disagree
+_DURATION_CONFLICT_SCORE = 0.0       # match_duration: clearly different (≥ 3× tolerance)
+CONFLICT_DURATION = "duration"
+CONFLICT_DETAILS = "details"
+
+
+def _fingerprint_evidence(results: list, queried: set, file_data: dict,
+                          scene: dict, score) -> dict:
+    """What a fingerprint hit actually rests on, so nothing has to be assumed.
+
+    ``queried``: the algorithms sent; the provider does not say which one hit.
+    ``candidates``: distinct scenes returned; more than one is ambiguous.
+    ``conflicts``: evidence against the first scene: its duration clearly differs
+    from the file's, or the file's details mostly disagree with it.
+    """
+    conflicts = []
+    file_seconds = file_data.get("duration_seconds")
+    scene_seconds = scene.get("duration")
+    if file_seconds and scene_seconds and \
+            match_duration(file_seconds, scene_seconds) <= _DURATION_CONFLICT_SCORE:
+        conflicts.append(CONFLICT_DURATION)
+    if score.coverage >= _DETAILS_CONFLICT_COVERAGE and score.agreement < _DETAILS_CONFLICT_AGREEMENT:
+        conflicts.append(CONFLICT_DETAILS)
+    return {
+        "queried": sorted(queried),
+        "candidates": len({result.id for result in results}),
+        "conflicts": conflicts,
+    }
+
+
 async def _match_one_stashdb(file_data: dict, sem: asyncio.Semaphore,
-                             prefetched_fp: Optional[list] = None) -> dict:
+                             prefetched: Optional[dict] = None,
+                             on_decode=None) -> dict:
     """Match a single file against StashDB using fingerprint then text search.
 
-    ``prefetched_fp`` (F4): when not None it replaces the per-file fingerprint
-    lookup — non-empty is a batch hit, empty is an authoritative batch miss
-    (skip straight to text search). None means "no batch ran for this file"
-    and keeps the full per-file fingerprint path.
+    ``prefetched`` (F4): the batch's answer for this file, ``{"scenes",
+    "searched"}``, or None when no batch answered for it. A hit is used as is.
+    A miss only rules out the fingerprints it searched (F14): after an OSHash
+    miss the pHash is still reused or computed and looked up, and only a
+    searched pHash miss goes straight to text search. ``on_decode`` is told
+    when a pHash has to be computed, the slow step a caller may want to show.
     """
     async with sem:
         no_match = {"original": file_data, "match": None, "confidence": 0, "alternatives": []}
 
         # ── 1. Fingerprint search (highest accuracy) ──────────────────
         file_path = Path(file_data.get("path", ""))
-        fp_results = prefetched_fp
-        if fp_results is None and file_path.is_file():
+        searched = prefetched["searched"] if prefetched is not None else set()
+        fp_results = prefetched["scenes"] if prefetched is not None else None
+        queried = set(searched)
+        if not fp_results and "PHASH" not in searched and file_path.is_file():
             # OSHash reads the file head+tail (blocking disk I/O); run it in a
             # worker thread so a slow NAS read doesn't stall the event loop.
-            oshash = await asyncio.to_thread(compute_oshash, file_path)
+            # Not asked again when the batch already searched it.
+            oshash = (None if "OSHASH" in searched
+                      else await asyncio.to_thread(compute_oshash, file_path))
             # pHash reuse (F3): scan payload → catalog → live compute.
             phash = _cheap_phash(file_data, file_path)
             if phash is None:
+                if on_decode:
+                    on_decode()
                 # pHash computation is CPU-heavy; cap the live fallback.
                 try:
                     # Budget depends on the algorithm (F14): the stash-compatible
@@ -2272,6 +2849,7 @@ async def _match_one_stashdb(file_data: dict, sem: asyncio.Semaphore,
 
             if oshash or phash:
                 fp_results = await stashdb.find_by_fingerprint(oshash=oshash, phash=phash)
+                queried = {name for name, value in (("OSHASH", oshash), ("PHASH", phash)) if value}
 
         if fp_results:
             best = fp_results[0]
@@ -2285,16 +2863,20 @@ async def _match_one_stashdb(file_data: dict, sem: asyncio.Semaphore,
             # Register the matched studio so the site autocomplete is
             # populated for StashDB users too (parity with TPDB, F7).
             _add_known_site(scene_dict.get("site") or "", scene_dict.get("network") or "")
+            evidence = _fingerprint_evidence(fp_results, queried, file_data, scene_dict, ms)
+            # Only a single hit that nothing contradicts is lifted to the floor;
+            # otherwise the details' own agreement is all the score says.
+            unresolved = evidence["candidates"] > 1 or evidence["conflicts"]
+            floor = 0.0 if unresolved else _FINGERPRINT_FLOOR
             return {
                 "original": file_data,
                 "match": scene_dict,
-                "confidence": round(max(ms.agreement * 100, 90.0), 1),
+                "confidence": round(max(ms.agreement * 100, floor), 1),
                 "coverage": round(ms.coverage, 3),
                 "match_fields": ms.fields,
                 "alternatives": alts,
-                # Exact oshash/phash hit — near-certain regardless of the
-                # cascade %. The UI surfaces this as a "verified" badge.
                 "match_method": "fingerprint",
+                "fingerprint": evidence,
             }
 
         # ── 2. Resolve search title/site ──────────────────────────────
@@ -2433,9 +3015,9 @@ async def _cached_match(file_data: dict, do_match, refresh: bool, source: str,
     """
     oshash = file_data.get("oshash")
     if not refresh and oshash:
-        cached = _match_cache_lookup(oshash, file_data)
+        cached = _match_cache_lookup(oshash, file_data, source)
         if cached is not None:
-            return cached
+            return _apply_field_choices(cached, source)
     result = await do_match()
     if oshash and isinstance(result, dict) and result.get("match"):
         updates[oshash] = _make_cache_entry(
@@ -2443,8 +3025,64 @@ async def _cached_match(file_data: dict, do_match, refresh: bool, source: str,
             result.get("match_method"),
             coverage=result.get("coverage"),
             match_fields=result.get("match_fields"),
+            alternatives=result.get("alternatives"),
+            fingerprint=result.get("fingerprint"),
         )
-    return result
+        _compare_with_decision(result, source, _match_cache_store.get_key(oshash))
+    return _apply_field_choices(result, source) if isinstance(result, dict) else result
+
+
+def _record_field_choices(oshash: str, req: "ManualMetadataRequest", metadata: dict) -> None:
+    choices = {field: choice.model_dump() for field, choice in (req.field_choices or {}).items()}
+    accepted = {field: metadata.get(field) for field in metadata_merge.MERGEABLE_FIELDS}
+
+    def _save(store: dict) -> bool:
+        record = metadata_merge.record_choices(store.get(oshash), choices, req.sources, accepted, _time.time())
+        if record is None:
+            return False
+        store[oshash] = record
+        return True
+
+    _field_store.mutate(_save)
+
+
+def _apply_field_choices(result: dict, source: str) -> dict:
+    """The match with the file's per-field choices and locks applied (R05), so the
+    card, the name, the NFO and the tags all start from the same values. The
+    cache keeps the provider's own scene; only this result is merged."""
+    oshash = (result.get("original") or {}).get("oshash")
+    record = _field_store.get_key(oshash) if oshash and result.get("match") else None
+    if not record:
+        return result
+    match_source = result.get("match_source") or source
+    merged, updated, sources = metadata_merge.apply(result["match"], match_source, record, _time.time())
+    if updated != record:
+        _field_store.mutate(lambda store: store.__setitem__(oshash, updated) or True, defer=True)
+    return {**result, "match": merged, "field_sources": sources}
+
+
+def _compare_with_decision(result: dict, source: str, existing: Optional[dict]) -> None:
+    """Say how a fresh match relates to what the user decided before (F13).
+
+    The same scene keeps its confirmation. A different one is a proposal, and
+    the row names the scene that was confirmed, so the user can choose.
+    """
+    if not existing or not existing.get("user_confirmed") or not existing.get("scene"):
+        return
+    same_scene = (_scene_identity(result["match"], source)
+                  == _scene_identity(existing["scene"], existing.get("source")))
+    if same_scene and _confirmed_decision(existing) is not None:
+        result["user_confirmed"] = True
+        return
+    if same_scene:
+        result["confirmation_unverified"] = True
+        return
+    result["user_confirmed"] = False
+    result["previous_decision"] = {
+        "title": existing["scene"].get("title"),
+        "id": existing["scene"].get("id"),
+        "source": existing.get("source"),
+    }
 
 
 @app.post("/api/match")
@@ -2579,12 +3217,14 @@ async def match_stream(request: Request, session_id: str = Query(...)):
     cache_updates: dict = {}   # batched cache writes, flushed when the stream ends
 
     async def _match_one_sse(idx: int, file_data: dict,
-                             prefetched_fp: Optional[list] = None) -> None:
+                             prefetched: Optional[dict] = None) -> None:
         result = {"original": file_data, "match": None, "confidence": 0, "alternatives": []}
+        # The pHash decode is the slow step: say so, and keep the stream alive.
+        announce_decode = lambda: q.put_nowait((_SSE_STAGE, idx, file_data.get("filename", "")))
         try:
             if use_stashdb:
                 result = await _cached_match(
-                    file_data, lambda: _match_one_stashdb(file_data, sem, prefetched_fp),
+                    file_data, lambda: _match_one_stashdb(file_data, sem, prefetched, announce_decode),
                     req.refresh, "stashdb", cache_updates)
             else:
                 result = await _cached_match(
@@ -2603,7 +3243,7 @@ async def match_stream(request: Request, session_id: str = Query(...)):
         # so the per-file tasks below skip their individual fingerprint calls.
         # Defensive: a prefetch crash must never kill the stream — files just
         # fall back to the per-file path.
-        prefetched: dict[int, list] = {}
+        prefetched: dict[int, dict] = {}
         if use_stashdb:
             try:
                 prefetched = await _prefetch_stashdb_fingerprints(files, req.refresh)
@@ -2627,13 +3267,20 @@ async def match_stream(request: Request, session_id: str = Query(...)):
                     return
 
                 try:
-                    idx, result = await asyncio.wait_for(q.get(), timeout=30.0)
+                    item = await asyncio.wait_for(q.get(), timeout=_SSE_RESULT_TIMEOUT_S)
                 except asyncio.TimeoutError:
                     # Safety valve: client will reconnect via EventSource
                     yield "event: error\ndata: {\"detail\": \"timeout\"}\n\n"
                     for t in tasks:
                         t.cancel()
                     return
+                if item[0] == _SSE_STAGE:
+                    _, stage_index, stage_file = item
+                    stage = json.dumps({"index": stage_index, "filename": stage_file,
+                                        "stage": "fingerprint"})
+                    yield f"event: stage\ndata: {stage}\n\n"
+                    continue
+                idx, result = item
 
                 ordered[idx] = result
                 done_count += 1
@@ -2783,6 +3430,15 @@ async def preview_paths(req: PreviewPathsRequest):
 
 # ─── Rename Endpoint ───────────────────────────────────────────────────
 
+def _forbidden_rename_result(old_path: Path, new_path: Path,
+                             action: RenameAction) -> RenameResult:
+    result = RenameResult(success=False, old_path=old_path, new_path=new_path,
+                          action=action, error=FORBIDDEN_MESSAGE)
+    result.truncated = False
+    result.collision_resolved = False
+    return result
+
+
 @app.post("/api/rename")
 async def rename_files(req: RenameRequest, background_tasks: BackgroundTasks):
     """
@@ -2793,8 +3449,67 @@ async def rename_files(req: RenameRequest, background_tasks: BackgroundTasks):
     writing) is dispatched as a FastAPI BackgroundTask so that slow FFmpeg
     operations on large files never block the HTTP response.  The client can
     track Phase 2 progress by polling ``/api/embed-status/{job_id}``.
+
+    A real run goes through _run_once: the same ``operation_id`` returns the
+    original outcome instead of running again, and each file's intent is saved
+    before it changes.
     """
     action = RenameAction(req.action)
+    # Deterministic natural order server-side too (the UI already sorts before
+    # sending — this covers scripted API callers and keeps collision numbering
+    # reproducible for identical batches). Same _natural_key as browse/scan.
+    ordered_ops = sorted(req.operations,
+                         key=lambda op: _natural_key(str(op.get("old_path", ""))))
+    if action == RenameAction.TEST:
+        return await _perform_rename(req, background_tasks, action, ordered_ops, None, None)
+
+    async def work(operation_id: str, item_ids: list[int]) -> dict:
+        return await _perform_rename(req, background_tasks, action, ordered_ops,
+                                     operation_id, item_ids)
+
+    items = [{"source": str(op.get("old_path", "")), "action": action.value} for op in ordered_ops]
+    return await _run_once(req.operation_id, OPERATION_KIND_RENAME, req, items, work,
+                           _interrupted_rename_response)
+
+
+def _companion_outcomes(result: RenameResult) -> list[dict]:
+    """Every companion's result, because the video's success says nothing about them."""
+    return [{"old_path": str(companion.old_path),
+             "new_path": str(companion.new_path) if companion.new_path else None,
+             "success": companion.success,
+             "error": companion.error}
+            for companion in result.companions]
+
+
+def _interrupted_rename_row(item: dict) -> dict:
+    outcome = item["outcome"]
+    completed = outcome in (OUTCOME_COMPLETED, OUTCOME_METADATA_PENDING)
+    errors = {OUTCOME_PENDING: PENDING_ITEM_MESSAGE, OUTCOME_UNCERTAIN: UNCERTAIN_ITEM_MESSAGE}
+    return {
+        "success": completed,
+        "old_path": item["source"],
+        "new_path": item["target"],
+        "action": item["action"],
+        "error": errors.get(outcome, item["detail"] if not completed else None),
+        "skipped": None,
+        "collision_resolved": False,
+        "truncated": False,
+        "embed_warning": METADATA_PENDING_MESSAGE if outcome == OUTCOME_METADATA_PENDING else None,
+        "companions_moved": 0,
+        "companions": [],
+    }
+
+
+def _interrupted_rename_response(items: list[dict]) -> dict:
+    return {"results": [_interrupted_rename_row(item) for item in items if item["primary_item"]],
+            "interrupted": True}
+
+
+async def _perform_rename(req: RenameRequest, background_tasks: BackgroundTasks,
+                          action: RenameAction, ordered_ops: list[dict],
+                          operation_id: Optional[str], item_ids: Optional[list[int]]) -> dict:
+    tracked = operation_id is not None
+    store = _operation_store
 
     # ── Phase 1: filesystem operations (sequential to avoid path conflicts) ──
     phase1 = []          # list of (result, new_path, meta, cat) tuples
@@ -2803,13 +3518,36 @@ async def rename_files(req: RenameRequest, background_tasks: BackgroundTasks):
     alias_learn_jobs = []  # (file_performers, api_performers) per confirm (F12)
     fp_submissions = 0     # per-request cap on opt-in StashDB contributions (F5)
     reserved: set[str] = set()  # targets claimed by THIS batch (collision policy, F1)
-    # Deterministic natural order server-side too (the UI already sorts before
-    # sending — this covers scripted API callers and keeps collision numbering
-    # reproducible for identical batches). Same _natural_key as browse/scan.
-    ordered_ops = sorted(req.operations,
-                         key=lambda op: _natural_key(str(op.get("old_path", ""))))
-    for operation in ordered_ops:
-        old_path   = Path(operation["old_path"])
+    skipped_items: list[int] = []
+    moved_companions: list[int] = []
+    embed_items: dict[str, tuple[str, int]] = {}  # new path -> (claim owner, item id)
+    for position, operation in enumerate(ordered_ops):
+        item_id = item_ids[position] if tracked else None
+        skipped_items.append(item_id)
+        old_path   = Path(str(operation.get("old_path", "")))
+        if not _is_allowed_path(old_path):
+            phase1.append((_forbidden_rename_result(old_path, old_path, action),
+                           old_path, {}, None))
+            continue
+        if await asyncio.to_thread(_changed_since_scan, operation.get("file_data") or {}, old_path):
+            result = RenameResult(success=False, old_path=old_path, new_path=None, action=action,
+                                  error=_CHANGED_SINCE_SCAN_MESSAGE)
+            result.truncated = False
+            result.collision_resolved = False
+            phase1.append((result, old_path, {}, None))
+            continue
+        # A mode that only writes into the file can't do anything for a file it
+        # can't write, so the file isn't moved for it either. The preview says so.
+        # Links are left out: they never get container tags, and their rows say why.
+        if req.embed_mode in CONTAINER_ONLY_MODES and action.value not in _LINKING_ACTIONS:
+            unsupported = await asyncio.to_thread(_container_write_problem, old_path)
+            if unsupported:
+                result = RenameResult(success=False, old_path=old_path, new_path=None, action=action,
+                                      error=_CONTAINER_REFUSED_MESSAGE.format(reason=unsupported))
+                result.truncated = False
+                result.collision_resolved = False
+                phase1.append((result, old_path, {}, None))
+                continue
         scene_data = operation.get("scene_data", {})
         file_data  = operation.get("file_data", {})
         tmpl       = operation.get("template", TEMPLATES["simple"])
@@ -2823,12 +3561,16 @@ async def rename_files(req: RenameRequest, background_tasks: BackgroundTasks):
         new_path = build_new_path(old_path, tmpl, bindings, report=path_report)
         if flat:
             new_path = old_path.parent / new_path.name
+        if not _is_allowed_path(new_path):
+            phase1.append((_forbidden_rename_result(old_path, new_path, action),
+                           new_path, {}, None))
+            continue
 
         # Collision policy (F1): resolve against the disk AND the targets this
         # batch already claimed, BEFORE touching the filesystem. Applies in
         # test mode too, so the preview shows the exact suffixed names.
         resolved_target, skip_code, collision_resolved = resolve_collision(
-            old_path, new_path, req.on_conflict, reserved)
+            old_path, new_path, req.on_conflict, reserved | _path_claims.held())
         if resolved_target is None:
             if skip_code == "target_exists":
                 result = RenameResult(
@@ -2846,6 +3588,36 @@ async def rename_files(req: RenameRequest, background_tasks: BackgroundTasks):
         new_path = resolved_target
         reserved.add(str(new_path))
 
+        # The claim, then the intent, and only then the first change to the disk.
+        group_id = uuid.uuid4().hex[:12]
+        planned_companions = plan_companions(old_path, new_path)
+        source_identity = file_identity(old_path)
+        claim_owner = f"{operation_id}:{item_id}"
+        companion_items: dict[str, int] = {}
+        refusal = None
+        if tracked and not _path_claims.claim(
+                claim_owner, [old_path, new_path, *chain.from_iterable(planned_companions)]):
+            refusal = PATH_BUSY_MESSAGE
+        elif tracked:
+            try:
+                companion_items = await asyncio.to_thread(
+                    store.intend, item_id, str(new_path), group_id, source_identity,
+                    [{"source": str(source), "target": str(target),
+                      "identity": file_identity(source)}
+                     for source, target in planned_companions])
+            except OperationStoreError as store_error:
+                print(f"WARNING: could not record a rename: {store_error}")
+                _path_claims.release(claim_owner)
+                refusal = OPERATION_STORE_MESSAGE
+        if refusal:
+            result = RenameResult(success=False, old_path=old_path, new_path=new_path,
+                                  action=action, error=refusal)
+            result.truncated = bool(path_report.get("truncated"))
+            result.collision_resolved = False
+            phase1.append((result, new_path, {}, None))
+            continue
+        skipped_items.pop()
+
         # Move the video AND its same-stem companions (subtitles / NFO / artwork)
         # with the same action, so a rename never orphans a `.srt`/`-poster.jpg`
         # next to the old name (F2). Companion results ride on result.companions.
@@ -2854,7 +3626,24 @@ async def rename_files(req: RenameRequest, background_tasks: BackgroundTasks):
         # copy; run inline it blocks the single event loop for the whole batch
         # and /api/health (Docker HEALTHCHECK, 10s) times out.
         result = await asyncio.to_thread(
-            execute_rename_with_companions, old_path, new_path, action)
+            execute_rename_with_companions, old_path, new_path, action, _is_allowed_path,
+            source_identity, planned_companions)
+        if tracked:
+            companions_here = [companion_items[str(companion.old_path)]
+                               for companion in result.companions if companion.success]
+            moved_companions.extend(companions_here)
+            for companion in result.companions:
+                if not companion.success:
+                    await asyncio.to_thread(store.set_state,
+                                            [companion_items[str(companion.old_path)]],
+                                            STATE_FAILED, companion.error)
+            if result.success:
+                await asyncio.to_thread(store.set_state, [item_id, *companions_here],
+                                        STATE_COMMITTED)
+                embed_items[str(new_path)] = (claim_owner, item_id)
+            else:
+                await asyncio.to_thread(store.set_state, [item_id], STATE_FAILED, result.error)
+                _path_claims.release(claim_owner)
         # F10: preflight flags for the modal summary — the suffix policy changed
         # this name / a component was byte-budget shortened.
         result.collision_resolved = collision_resolved
@@ -2895,15 +3684,19 @@ async def rename_files(req: RenameRequest, background_tasks: BackgroundTasks):
         if result.success and action != RenameAction.TEST:
             # One group id per operation (F10): the video and every companion
             # it dragged along revert together, in one click.
-            gid = uuid.uuid4().hex[:12]
-            history_batch.append((old_path, new_path, action.value, True, None, gid))
+            gid = group_id
+            if not result.no_op:
+                history_batch.append((old_path, new_path, action.value, True, None, gid,
+                                      result.result_identity))
             # Renaming a file is the user accepting its match → confirm it in the
             # cache (only when a real scene was attached). oshash is content-
             # stable, so the confirmation still hits after the move/rename.
             oshash = file_data.get("oshash")
             if oshash and scene_data.get("title"):
                 confirm_updates[oshash] = _make_cache_entry(
-                    scene_data, "confirmed", 100.0, confirmed=True)
+                    scene_data,
+                    scene_data.get("source") or file_data.get("datasource") or "tpdb",
+                    100.0, confirmed=True)
                 # A confirmed match is ground truth — queue it for alias
                 # learning (F12): filename performers that fuzzy-miss every
                 # scene performer may be TPDB-known aliases worth remembering.
@@ -2952,7 +3745,8 @@ async def rename_files(req: RenameRequest, background_tasks: BackgroundTasks):
             for comp in result.companions:
                 if comp.success and comp.new_path:
                     history_batch.append(
-                        (comp.old_path, comp.new_path, action.value, True, None, gid))
+                        (comp.old_path, comp.new_path, action.value, True, None, gid,
+                         comp.result_identity))
                     try:
                         if action == RenameAction.MOVE and str(comp.new_path) != str(comp.old_path):
                             catalog.forget(str(comp.old_path))
@@ -2965,6 +3759,11 @@ async def rename_files(req: RenameRequest, background_tasks: BackgroundTasks):
     # rather than one full-file rewrite per file (previously O(n²) per batch).
     if history_batch:
         history.add_entries(history_batch)
+    if tracked:
+        await asyncio.to_thread(store.set_state, skipped_items, STATE_SKIPPED)
+        await asyncio.to_thread(store.set_state, moved_companions, STATE_FINISHED)
+        await asyncio.to_thread(store.set_state,
+                                [item for _, item in embed_items.values()], STATE_EMBEDDING)
     if confirm_updates:
         _match_cache_flush(confirm_updates)
     if alias_learn_jobs:
@@ -2990,6 +3789,7 @@ async def rename_files(req: RenameRequest, background_tasks: BackgroundTasks):
             # Number of companion sidecars (subtitles/NFO/artwork) moved with this
             # file (F2) — the UI shows "+N companion file(s)" on the row.
             "companions_moved": sum(1 for c in result.companions if c.success),
+            "companions": _companion_outcomes(result),
         }
         for result, _, _, _ in phase1
     ]
@@ -3010,7 +3810,7 @@ async def rename_files(req: RenameRequest, background_tasks: BackgroundTasks):
     if job_id is None:
         job_id = uuid.uuid4().hex
         _job_create(job_id, len(embeddable), kind="embed")
-    background_tasks.add_task(_run_embed_phase, job_id, embeddable, req.embed_mode)
+    _start_tracked(_run_embed_phase(job_id, embeddable, req.embed_mode, embed_items))
     return {"results": phase1_results, "embed_job_id": job_id}
 
 
@@ -3018,30 +3818,33 @@ async def rename_files(req: RenameRequest, background_tasks: BackgroundTasks):
 # parallel I/O.  2 concurrent jobs keeps throughput high while avoiding timeouts.
 # Lazy-initialised inside _run_embed_phase so it is always created inside the
 # running event loop (safe across all Python 3.x versions).
-_embed_sem: Optional[asyncio.Semaphore] = None
-_embed_sem_size: Optional[int] = None   # limit the live semaphore was built for
+_embed_gate: Optional[AdjustableGate] = None
 
 
-def _get_embed_sem() -> asyncio.Semaphore:
-    """The embed concurrency gate, rebuilt when the effective limit changes.
+def _get_embed_gate() -> AdjustableGate:
+    """The one embed concurrency gate, always at the current setting.
 
-    _run_embed_phase takes this ONCE per phase and closes over it, so changing
-    the setting never disturbs a batch already running — the new limit applies to
-    the next one. (A chunked rename whose setting changes mid-batch can briefly
-    run one chunk under each limit; bounded, and far safer than mutating a
-    semaphore other coroutines are parked on.)
+    A changed setting applies to files not yet admitted, including ones already
+    queued. Files running keep running, and nothing new starts until the count is
+    below the new limit.
     """
-    global _embed_sem, _embed_sem_size
-    want = _effective_embed_concurrency()
-    if _embed_sem is None or _embed_sem_size != want:
-        _embed_sem = asyncio.Semaphore(want)
-        _embed_sem_size = want
-    return _embed_sem
+    global _embed_gate
+    limit = _effective_embed_concurrency()
+    if _embed_gate is None:
+        _embed_gate = AdjustableGate(limit)
+    _embed_gate.set_limit(limit)
+    return _embed_gate
 
 
 # Poster download (F3). Bounded concurrency so a large batch rename doesn't fire
 # hundreds of simultaneous CDN GETs (the embed gather runs all files at once).
 _POSTER_MAX_BYTES = 20 * 1024 * 1024   # 20 MB cap on a fetched poster
+_POSTER_TIMEOUT_S = 10.0
+# Hosts on a local network an operator trusts for artwork. Everything else must
+# resolve to public addresses only (F29).
+_ARTWORK_ALLOWED_HOSTS = frozenset(
+    host.strip().lower() for host in os.getenv("AMM_ARTWORK_ALLOWED_HOSTS", "").split(",") if host.strip())
+_POSTER_SKIPPED_MESSAGE = "The poster was not downloaded: {reason}"
 _poster_sem: Optional[asyncio.Semaphore] = None
 
 
@@ -3052,40 +3855,73 @@ def _get_poster_sem() -> asyncio.Semaphore:
     return _poster_sem
 
 
-async def _download_poster(url: str, dest: Path) -> bool:
-    """Best-effort fetch of an image URL → write it to ``dest`` (<stem>-poster.jpg).
+def _clear_global_tags_args(file_path: Path) -> list[str]:
+    """FFmpeg arguments that remove the file's global tags and nothing else.
 
-    This is a SERVER-SIDE fetch of a URL supplied by the metadata API, so it is
-    hardened against SSRF/abuse even though the URL comes from a trusted source:
-      • only ``http``/``https`` schemes;
-      • redirects are NOT followed (blocks a redirect to an internal host);
-      • the response must be an ``image/*`` Content-Type;
-      • the body is size-capped (``_POSTER_MAX_BYTES``).
-    Never raises and never partially writes a bad file — returns True only when a
-    valid image was written. The 10 s timeout keeps a slow/unreachable CDN from
-    stalling the background embed. ``dest`` must already be inside a path-validated
-    media directory (the caller derives it from the just-renamed file).
+    "-map_metadata -1" would be simpler, but it also strips chapter names, which
+    the setting promises to keep. So everything stays mapped and each global tag
+    is blanked by name, and FFmpeg drops a tag with an empty value. Stream tags
+    such as audio language ride along either way. If the names can't be read, -1
+    still clears the tags, which is what the user asked for.
+    """
+    try:
+        probe = subprocess.run(
+            [ffprobe_path(), "-v", "error", "-show_entries", "format_tags",
+             "-of", "json", str(file_path)],
+            capture_output=True, text=True, timeout=_TAG_PROBE_TIMEOUT_S, check=True)
+        tag_names = json.loads(probe.stdout).get("format", {}).get("tags", {})
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return ["-map_metadata", "-1"]
+    arguments = ["-map_metadata", "0"]
+    for name in tag_names:
+        arguments.extend(["-metadata", f"{name}="])
+    return arguments
+
+
+def _write_sidecar(path: Path, data: bytes) -> None:
+    """Write an NFO or poster atomically and record how to undo it.
+
+    The atomic replace also separates a hardlinked sidecar from its other copy. A
+    symlink made by a Symlink rename is replaced the same way; any other symlink
+    raises ForeignSidecarLink, because it points somewhere this app knows nothing about.
+    """
+    receipt = write_sidecar_file(path, data, history.link_is_ours(path), _SIDECAR_BACKUP_DIR)
+    if receipt is not None:
+        history.add_sidecar_receipt(receipt)
+
+
+async def _fetch_poster(url: str, dest: Path) -> Optional[str]:
+    """Fetch an artwork URL into ``dest`` (<stem>-poster.jpg). None on success,
+    otherwise why it was skipped, phrased for the user.
+
+    A server-side fetch of a URL the provider or the user supplied, so it goes
+    through ``fetch_image`` (F29): public addresses only unless the operator
+    allows a host, no redirects, the size capped while streaming, and the bytes
+    must be an image. An existing poster is replaced only by a complete new one
+    (``_write_sidecar``). ``dest`` must already be inside a path-validated media
+    directory (the caller derives it from the just-renamed file).
     """
     if not url or not isinstance(url, str):
-        return False
-    if not (url.startswith("https://") or url.startswith("http://")):
-        return False
+        return _POSTER_SKIPPED_MESSAGE.format(reason=REASON_BAD_URL)
     try:
         async with _get_poster_sem():
-            async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
-                resp = await client.get(
-                    url, headers={"User-Agent": "Adult-Media-Manager/1.0"}
-                )
-            if resp.status_code != 200:
-                return False
-            if not resp.headers.get("content-type", "").lower().startswith("image/"):
-                return False
-            data = resp.content
-            if not data or len(data) > _POSTER_MAX_BYTES:
-                return False
-            dest.write_bytes(data)
-            return True
-    except Exception:
+            data = await fetch_image(url, max_bytes=_POSTER_MAX_BYTES,
+                                     timeout_seconds=_POSTER_TIMEOUT_S,
+                                     allowed_hosts=_ARTWORK_ALLOWED_HOSTS)
+    except ImageFetchRefused as refused:
+        # The host only: a URL can carry tokens that don't belong in a log.
+        print(f"INFO: poster from {urlsplit(url).hostname or '?'} skipped: {refused}")
+        return _POSTER_SKIPPED_MESSAGE.format(reason=refused)
+    await asyncio.to_thread(_write_sidecar, dest, data)
+    return None
+
+
+async def _download_poster(url: str, dest: Path) -> bool:
+    """Whether the poster was written; the batch path only needs that."""
+    try:
+        return await _fetch_poster(url, dest) is None
+    except (OSError, ForeignSidecarLink) as error:
+        print(f"WARNING: poster write failed for {dest.name}: {error}")
         return False
 
 
@@ -3117,15 +3953,127 @@ async def _refresh_fingerprint_after_embed(
     await asyncio.to_thread(_match_cache_rekey, old_oshash, new_oshash,
                             delete_old=delete_old)
     try:
-        size = path.stat().st_size
         await asyncio.to_thread(catalog.update_fingerprint, str(path),
-                                new_oshash, size)
+                                new_oshash, file_generation(path.stat()))
     except Exception as e:
         print(f"WARNING: catalog fingerprint refresh failed: {e}")
     return new_oshash
 
 
-async def _run_embed_phase(job_id: str, tasks: list, embed_mode: str = "embed") -> None:
+_TAG_PROBE_TIMEOUT_S = 30
+_STREAM_PROBE_TIMEOUT_S = 60
+_STREAMS_UNREADABLE_MESSAGE = "Could not read this file's streams, so it was left unchanged"
+_STREAMS_NOT_KEPT_MESSAGE = ("Left unchanged: rewriting it would have {details}. "
+                             "Use NFO only, or Both for an in-place tag edit")
+_STREAMS_UNSUPPORTED_MESSAGE = ("Left unchanged: its {container} format can't rewrite every "
+                                "stream it holds. Use NFO only, or Both for an in-place tag edit")
+_UNSUPPORTED_STREAM_ERRORS = ("not currently supported in container",
+                              "Could not find tag for codec")
+
+
+_CONTAINER_TAGS_SKIPPED_NOTE = "Container tags not written: {reason}. The NFO carries the metadata"
+_CONTAINER_TAGS_FAILED_MESSAGE = ("Nothing written: {reason}. Choose a mode that writes an NFO, "
+                                  "or NFO only, for this file")
+_CONTAINER_REFUSED_MESSAGE = ("Not changed: {reason}, and this mode only writes tags into the "
+                              "file. Choose a mode that writes an NFO, or NFO only")
+
+
+_CONTENT_VERSION_FIELDS = ("size", "modified_ns")
+_CHANGED_SINCE_SCAN_MESSAGE = ("This file changed since it was scanned, so the match may "
+                               "no longer fit it. Scan it again before renaming")
+
+
+def _changed_since_scan(file_data: dict, file_path: Path) -> bool:
+    """Whether the file is no longer the version the scan described (F12).
+
+    A rename moves the file and writes the scan's match into it, so a file
+    replaced since then must not be renamed under that match. A change the app
+    made itself (an embed) still counts as the same file. Requests without the
+    scan's version (older clients, scripts) are not checked.
+
+    Size and modification time decide, not inode and device: a move across
+    filesystems changes those while keeping the content. Duration and pHash
+    reuse still require the full version.
+    """
+    if file_data.get("modified_ns") is None:
+        return False
+    try:
+        generation = file_generation(file_path.stat())
+    except OSError:
+        return False   # a missing file is reported by the rename itself
+    scanned = all(_same_as_sent(file_data.get(field), generation[field]) for field in _CONTENT_VERSION_FIELDS)
+    return not scanned and not catalog.app_wrote(str(file_path), generation)
+
+
+def _same_as_sent(sent, actual: int) -> bool:
+    """Whether a number the page sent back is this value. A page holds numbers as
+    doubles, so a nanosecond mtime returns rounded to about 256 ns; Python's float
+    is the same double, so comparing as floats is exactly what survives the trip."""
+    return isinstance(sent, (int, float)) and float(sent) == float(actual)
+
+
+def _container_write_problem(file_path: Path) -> Optional[str]:
+    """Why the remux can't rewrite this file, judged by what the file really is."""
+    try:
+        probe = subprocess.run(
+            [ffprobe_path(), "-v", "error", "-show_entries", "format=format_name",
+             "-of", "json", str(file_path)],
+            capture_output=True, text=True, timeout=_STREAM_PROBE_TIMEOUT_S, check=True)
+        format_name = json.loads(probe.stdout).get("format", {}).get("format_name")
+    except (OSError, subprocess.SubprocessError, ValueError):
+        format_name = None
+    return container_write_problem(file_path.suffix, format_name)
+
+
+def _read_stream_inventory(file_path: Path) -> Optional[dict]:
+    """A file's streams and chapters, or None if they can't be read."""
+    try:
+        probe = subprocess.run(
+            [ffprobe_path(), "-v", "error", "-show_streams", "-show_chapters",
+             "-of", "json", str(file_path)],
+            capture_output=True, text=True, timeout=_STREAM_PROBE_TIMEOUT_S, check=True)
+        summary = summarize_streams(json.loads(probe.stdout))
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    return summary if summary["streams"] else None
+_LINKING_ACTIONS = frozenset({RenameAction.HARDLINK.value, RenameAction.SYMLINK.value})
+
+
+def _read_identities(paths) -> dict:
+    """Current FileIdentity per path; None for a path that is not there."""
+    identities = {}
+    for path in paths:
+        try:
+            identities[path] = FileIdentity.of(os.lstat(path))
+        except OSError:
+            identities[path] = None
+    return identities
+
+
+def _rewrites_since(before: dict) -> list[tuple]:
+    """(path, before, after) for ``before``, ready for history.record_rewrites."""
+    after = _read_identities(before)
+    return [(path, before[path], after[path]) for path in before]
+
+
+def _embed_written_paths(video_path: Path) -> tuple[Path, Path, Path]:
+    """Every file an embed may rewrite, including sidecars renamed with the video."""
+    return (video_path, video_path.with_suffix(".nfo"),
+            video_path.with_name(video_path.stem + "-poster.jpg"))
+
+
+def _finish_embed_file(embed_items: Optional[dict], path: Path) -> None:
+    """A file's last write is done: record it and let other actions at it."""
+    owner_and_item = (embed_items or {}).get(str(path))
+    if owner_and_item is None:
+        return
+    owner, item_id = owner_and_item
+    _operations().set_state([item_id], STATE_FINISHED)
+    _path_claims.release(owner)
+
+
+async def _run_embed_phase(job_id: str, tasks: list, embed_mode: str = "embed",
+                           embed_items: Optional[dict] = None) -> None:
     """
     Background task: write metadata for each successfully renamed file.
 
@@ -3168,12 +4116,16 @@ async def _run_embed_phase(job_id: str, tasks: list, embed_mode: str = "embed") 
     entries = await asyncio.to_thread(_build_entries)
     job.setdefault("files", []).extend(entries)
 
-    embed_sem = _get_embed_sem()
+    embed_gate = _get_embed_gate()
     nfo_only   = embed_mode == "nfo_only"     # sidecar, no container
     # Container-only modes (no sidecar): in-place strategy or pure remux.
     embed_only = embed_mode in ("embed_only", "remux_only")
 
+    rewrites: list[tuple] = []
+
     async def _embed_one(result, new_path, meta, cat, entry=None):
+        identities_before = await asyncio.to_thread(
+            _read_identities, _embed_written_paths(result.new_path))
         warning = None
         new_oshash = None
         embed_failed = False
@@ -3192,7 +4144,7 @@ async def _run_embed_phase(job_id: str, tasks: list, embed_mode: str = "embed") 
             # Container write for embed/smart/embed_only (skipped for nfo_only). The
             # concurrency cap matters for the FFmpeg remux; nfo_only skips it entirely.
             if not nfo_only:
-                async with embed_sem:
+                async with embed_gate:
                     if entry is not None:
                         entry["status"] = "embedding"
                     # Live per-file progress for the queue-panel underline bar.
@@ -3201,10 +4153,11 @@ async def _run_embed_phase(job_id: str, tasks: list, embed_mode: str = "embed") 
                     # …and the stage name beside it. The embed chain reports its
                     # own steps (staging wait, remux, copy-back); the tail below
                     # is set directly, since this function runs it.
-                    _scb = ((lambda s, _e=entry: _e.__setitem__("stage", s))
+                    _scb = ((lambda s, _e=entry: _set_file_stage(_e, s))
                             if entry is not None else None)
-                    ok, err = await _embed_for_mode(result.new_path, meta, embed_mode,
-                                                    progress_cb=_pcb, stage_cb=_scb)
+                    ok, err = await _embed_for_mode(
+                        result.new_path, meta, embed_mode, progress_cb=_pcb, stage_cb=_scb,
+                        known_linked=bool(cat and cat.get("action") in _LINKING_ACTIONS))
                     # The container write is the ONLY step that reports a number.
                     # Everything still to come for this file — the fingerprint
                     # re-hash below, the poster fetch and the NFO write — measures
@@ -3223,6 +4176,10 @@ async def _run_embed_phase(job_id: str, tasks: list, embed_mode: str = "embed") 
                         embed_failed = True
                         if entry is not None:
                             entry["detail"] = str(err)[:200]
+                    elif err:
+                        warning = err
+                        if entry is not None:
+                            entry["detail"] = err
                     else:
                         # F6: the write changed the file's bytes — re-key the match
                         # cache + catalog to the post-embed hash so the confirmation
@@ -3231,7 +4188,7 @@ async def _run_embed_phase(job_id: str, tasks: list, embed_mode: str = "embed") 
                         # on a multi-GB file over NAS it is minutes of apparent
                         # silence otherwise.
                         if entry is not None:
-                            entry["stage"] = _STAGE_REHASHING
+                            _set_file_stage(entry, _STAGE_REHASHING)
                         new_oshash = await _refresh_fingerprint_after_embed(
                             result.new_path,
                             cat.get("oshash") if cat else None,
@@ -3244,12 +4201,12 @@ async def _run_embed_phase(job_id: str, tasks: list, embed_mode: str = "embed") 
                 # Poster (F3): only meaningful alongside the NFO that references it.
                 if _FETCH_POSTERS and meta.get("poster_url"):
                     if entry is not None:
-                        entry["stage"] = _STAGE_POSTER
+                        _set_file_stage(entry, _STAGE_POSTER)
                     poster_dest = result.new_path.with_name(result.new_path.stem + "-poster.jpg")
                     if await _download_poster(meta["poster_url"], poster_dest):
                         meta = {**meta, "poster_path": poster_dest.name}
                 if entry is not None:
-                    entry["stage"] = _STAGE_NFO
+                    _set_file_stage(entry, _STAGE_NFO)
                 try:
                     # F1: XML serialise + file write — off the loop (see the
                     # _refresh_fingerprint_after_embed note above).
@@ -3299,7 +4256,11 @@ async def _run_embed_phase(job_id: str, tasks: list, embed_mode: str = "embed") 
             # A terminal row is not in any stage. Cleared rather than left at
             # the last one so the payload never describes a finished file as
             # mid-step, however the client chooses to render it.
-            entry["stage"] = None
+            _set_file_stage(entry, None)
+        try:
+            rewrites.extend(await asyncio.to_thread(_rewrites_since, identities_before))
+        except Exception as e:   # F6: must never cost the count below
+            print(f"WARNING: could not re-read {result.new_path} after embed: {e}")
         # F3: durable audit row — the in-memory job (and this status) is gone
         # after EMBED_JOB_TTL, so persist mode/outcome/reason/bytes/duration.
         # Off the loop (F1 discipline) and best-effort: catalog.log_embed
@@ -3313,6 +4274,10 @@ async def _run_embed_phase(job_id: str, tasks: list, embed_mode: str = "embed") 
             )
         except Exception as e:   # F6: an audit write must never cost the count
             print(f"WARNING: embed_log write failed for {result.new_path}: {e}")
+        try:
+            await asyncio.to_thread(_finish_embed_file, embed_items, result.new_path)
+        except OperationStoreError as e:
+            print(f"WARNING: could not record a finished embed: {e}")
         # MUST be the last thing and MUST always run: the completion check below
         # reads job["done"], so a skipped increment leaves the job permanently
         # short of its total and the UI polling forever.
@@ -3330,6 +4295,12 @@ async def _run_embed_phase(job_id: str, tasks: list, embed_mode: str = "embed") 
     for r in results:
         if isinstance(r, BaseException):
             print(f"WARNING: embed task raised past its guard: {r}")
+    # One history write for the whole batch. If this is lost the receipts are
+    # stale, which makes Revert refuse rather than act on the wrong file.
+    try:
+        await asyncio.to_thread(history.record_rewrites, rewrites)
+    except Exception as e:
+        print(f"WARNING: history receipt update failed: {e}")
     # Chunk-shared jobs (_job_extend): several background tasks report into one
     # job, so completion belongs to whichever task drains the LAST unit — not
     # to each task's own gather. Everything is loop-local (no threads), so this
@@ -3340,6 +4311,7 @@ async def _run_embed_phase(job_id: str, tasks: list, embed_mode: str = "embed") 
         # rekeys above were deferred (see _JsonStore.mutate) and land here.
         try:
             await asyncio.to_thread(_match_cache_store.flush)
+            await asyncio.to_thread(_field_store.flush)
         except Exception as e:
             print(f"WARNING: match-cache flush after embed phase failed: {e}")
 
@@ -3348,7 +4320,7 @@ async def _run_embed_phase(job_id: str, tasks: list, embed_mode: str = "embed") 
 
 async def _run_manual_embed_job(
     job_id: str, file_path: Path, metadata: dict, embed_mode: str,
-    old_oshash: Optional[str] = None,
+    old_oshash: Optional[str] = None, embed_items: Optional[dict] = None,
 ) -> None:
     """
     Background container-embed for a single manual metadata save.
@@ -3356,7 +4328,7 @@ async def _run_manual_embed_job(
     The NFO sidecar is already written synchronously by the request handler, so
     this only performs the heavy FFmpeg remux (embed_mode "embed"/"smart").  It
     mirrors _run_embed_phase's job bookkeeping for ONE file and shares the same
-    _embed_sem, so manual saves and rename Phase-2 embeds never saturate NAS
+    embed gate, so manual saves and rename Phase-2 embeds never saturate NAS
     bandwidth together.  Progress is polled via /api/embed-status/{job_id}.
 
     Identical on every build target — pure stdlib + the shared embed helpers,
@@ -3391,13 +4363,14 @@ async def _run_manual_embed_job(
         _mjob.setdefault("files", []).append(entry)
 
     embed_failed = False
+    identities_before = await asyncio.to_thread(_read_identities, (file_path,))
     try:
-        async with _get_embed_sem():
+        async with _get_embed_gate():
             if entry is not None:
                 entry["status"] = "embedding"
             _pcb = ((lambda p, _e=entry: _e.__setitem__("progress", round(p * 100, 1)))
                     if entry is not None else None)
-            _scb = ((lambda s, _e=entry: _e.__setitem__("stage", s))
+            _scb = ((lambda s, _e=entry: _set_file_stage(_e, s))
                     if entry is not None else None)
             ok, err = await _embed_for_mode(file_path, metadata, embed_mode,
                                             progress_cb=_pcb, stage_cb=_scb)
@@ -3411,13 +4384,17 @@ async def _run_manual_embed_job(
                 embed_failed = True
                 if entry is not None:
                     entry["detail"] = str(err)[:200]
+            elif err:
+                warning = err
+                if entry is not None:
+                    entry["detail"] = err
             else:
                 # F6: the embed changed the file's bytes — re-key the confirm
                 # the request handler stored under the pre-embed hash. Old key
                 # kept: an in-place edit has no action context, and an unknown
                 # hardlink/copy elsewhere may still carry the old bytes.
                 if entry is not None:
-                    entry["stage"] = _STAGE_REHASHING
+                    _set_file_stage(entry, _STAGE_REHASHING)
                 await _refresh_fingerprint_after_embed(
                     file_path, old_oshash, delete_old=False)
     except Exception as e:  # never let a background crash leave the job stuck
@@ -3426,11 +4403,17 @@ async def _run_manual_embed_job(
         if entry is not None and entry.get("detail") is None:
             entry["detail"] = str(e)[:200]
 
+    try:
+        await asyncio.to_thread(
+            history.record_rewrites, await asyncio.to_thread(_rewrites_since, identities_before))
+    except Exception as e:   # the job's completion below must still happen
+        print(f"WARNING: history receipt update failed: {e}")
+
     _status = ("error" if embed_failed
                else "warning" if warning else "done")
     if entry is not None:
         entry["status"] = _status
-        entry["stage"] = None   # terminal rows carry no stage (see batch path)
+        _set_file_stage(entry, None)   # terminal rows carry no stage (see batch path)
     # F3: manual saves are embeds too — log them on the SAME audit trail as the
     # batch path, or "did this file get remuxed?" would have a blind spot for
     # every file organised through Manual Edit.
@@ -3440,15 +4423,23 @@ async def _run_manual_embed_job(
         (entry.get("size") if entry is not None else None),
         _time.monotonic() - _mt0,
     )
+    try:
+        await asyncio.to_thread(_finish_embed_file, embed_items, file_path)
+    except OperationStoreError as e:
+        print(f"WARNING: could not record a finished embed: {e}")
     _job_progress(
         job_id, {"path": str(file_path), "warning": warning} if warning else None
     )
     try:
         await asyncio.to_thread(_match_cache_store.flush)
+        await asyncio.to_thread(_field_store.flush)
     except Exception as e:
         print(f"WARNING: match-cache flush after manual embed failed: {e}")
 
-    _job_finish(job_id)
+    # A metadata patch (R08) shares one job between its files: done when all are.
+    job = _embed_jobs.get(job_id)
+    if job is None or job["done"] >= job["total"]:
+        _job_finish(job_id)
 
 
 # ─── Embed-status Endpoints ────────────────────────────────────────────
@@ -3525,7 +4516,8 @@ async def list_active_jobs():
         print(f"WARNING: job store lists {len(orphaned)} running job(s) with no "
               f"in-memory counterpart: {orphaned}")
 
-    return {"jobs": jobs, "orphaned": orphaned}
+    return {"jobs": jobs, "orphaned": orphaned,
+            "interrupted": _job_store.list_interrupted()}
 
 
 @app.get("/api/embed-status/{job_id}")
@@ -3576,7 +4568,7 @@ async def embed_status(job_id: str):
             "status":   "complete" if job["complete"] else "running",
             # Per-file live states for the embed queue panel (memory-only —
             # absent after a restart, and the client simply skips the panel).
-            "files":    job.get("files", []),
+            "files":    _files_for_status(job.get("files", [])),
             # Wall-clock duration of the whole embed phase: still ticking while
             # running, frozen at completion. Monotonic-based — immune to NTP.
             "elapsed":  round((job.get("finished") or _time.monotonic())
@@ -3599,6 +4591,31 @@ async def embed_status(job_id: str):
         "warnings": stored["warnings"],
         "status":   stored["status"],
     }
+
+
+# ─── Browser login ────────────────────────────────────────────────────
+
+_SESSION_COOKIE_MAX_AGE_S = 30 * 24 * 3600
+_FAILED_LOGIN_DELAY_S = 1.0   # slows guessing; the event loop stays free
+
+
+class SessionRequest(BaseModel):
+    token: str
+
+
+@app.post(SESSION_PATH, status_code=204)
+async def create_session(req: SessionRequest, request: Request, response: Response):
+    """Exchange AMM_API_TOKEN for an HttpOnly cookie, so page code never holds it."""
+    if not _api_guard.token:
+        return
+    if not _api_guard.token_matches(req.token):
+        await asyncio.sleep(_FAILED_LOGIN_DELAY_S)
+        raise HTTPException(status_code=401, detail="Wrong access token")
+    is_https = (request.url.scheme == "https"
+                or request.headers.get("x-forwarded-proto") == "https")
+    response.set_cookie(SESSION_COOKIE, _api_guard.session_value(), httponly=True,
+                        samesite="strict", secure=is_https,
+                        max_age=_SESSION_COOKIE_MAX_AGE_S, path="/")
 
 
 # ─── Settings Endpoints ────────────────────────────────────────────────
@@ -3630,6 +4647,7 @@ async def get_settings():
         "embed_concurrency_source": _embed_concurrency_source(),
         "embed_concurrency_min": _EMBED_CONCURRENCY_MIN,
         "embed_concurrency_max": _EMBED_CONCURRENCY_MAX,
+        "provider_concurrency": _provider_limits(),
         # F5 — opt-in, DEFAULT OFF: only an explicit stored True enables it.
         "contribute_fingerprints": _load_settings().get("contribute_fingerprints") is True,
     }
@@ -3646,6 +4664,7 @@ class SaveSettingsRequest(BaseModel):
     # contribute_fingerprints: None = keep, True/False = set explicitly.
     clear_metadata:  Optional[bool] = None
     embed_concurrency: Optional[int] = None
+    provider_concurrency: Optional[dict[str, int]] = None
     # F5 — OPT-IN fingerprint contribution to StashDB. Tri-state on the wire:
     # None = leave unchanged, True/False = set explicitly (the generic truthy
     # prefs loop would treat False as "keep", silently making the opt-in
@@ -3715,6 +4734,19 @@ class SaveSettingsRequest(BaseModel):
         return v
 
 
+async def _refreshed_client(client, key_changed: bool, create, provider: str):
+    if client is not None and not key_changed:
+        client.budget.set_limit(_effective_provider_concurrency(provider))
+        client.budget.clear_rejected_credentials()
+        return client
+    if client is not None:
+        try:
+            await client.close()   # fire-and-forget: the old session is being dropped anyway
+        except Exception:
+            pass
+    return create()
+
+
 @app.post("/api/settings")
 async def save_settings(req: SaveSettingsRequest):
     """
@@ -3729,6 +4761,7 @@ async def save_settings(req: SaveSettingsRequest):
     """
     global tpdb, stashdb
 
+    keys_before = {provider: _effective_key(*_PROVIDER_KEYS[provider])[0] for provider in _PROVIDERS}
     settings = _load_settings()
     changed  = []          # API-key labels saved — surfaced in the UI toast
     removed  = []          # API-key labels cleared (F14) — separate toast
@@ -3784,6 +4817,14 @@ async def save_settings(req: SaveSettingsRequest):
             settings["embed_concurrency"] = wanted
             dirty = True
 
+    if req.provider_concurrency is not None:
+        wanted = {**_provider_limits(), **{
+            provider: max(provider_budget.LIMIT_MIN, min(provider_budget.LIMIT_MAX, limit))
+            for provider, limit in req.provider_concurrency.items() if provider in _PROVIDERS}}
+        if settings.get("provider_concurrency") != wanted:
+            settings["provider_concurrency"] = wanted
+            dirty = True
+
     if (req.clear_metadata is not None
             and settings.get("clear_metadata") != req.clear_metadata):
         settings["clear_metadata"] = req.clear_metadata
@@ -3792,20 +4833,13 @@ async def save_settings(req: SaveSettingsRequest):
     if dirty:
         _save_settings(settings)
 
-    # Hot-reload clients regardless of whether anything changed, so that a
-    # previously failing client (wrong key) can recover after correction.
-    old_tpdb    = tpdb
-    old_stashdb = stashdb
-    tpdb    = _init_tpdb()
-    stashdb = _init_stashdb()
-
-    # Close old HTTP sessions gracefully (fire-and-forget; ignore errors).
-    for old_client in (old_tpdb, old_stashdb):
-        if old_client is not None:
-            try:
-                await old_client.close()
-            except Exception:
-                pass
+    # A client whose key changed (or that has none yet) is made anew. The others
+    # are kept, with their new limit, so a pause a provider asked for still holds;
+    # a key they had rejected is tried again, since saving is the user saying so.
+    tpdb = await _refreshed_client(tpdb, _effective_key(*_PROVIDER_KEYS["tpdb"])[0] != keys_before["tpdb"],
+                                   _init_tpdb, "tpdb")
+    stashdb = await _refreshed_client(stashdb, _effective_key(*_PROVIDER_KEYS["stashdb"])[0] != keys_before["stashdb"],
+                                      _init_stashdb, "stashdb")
 
     _, tpdb_src    = _effective_key("TPDB_API_KEY",    "tpdb_api_key")
     _, stashdb_src = _effective_key("STASHDB_API_KEY", "stashdb_api_key")
@@ -3822,8 +4856,17 @@ async def save_settings(req: SaveSettingsRequest):
         "clear_metadata": _effective_clear_metadata(),
         "embed_concurrency": _effective_embed_concurrency(),
         "embed_concurrency_source": _embed_concurrency_source(),
+        "provider_concurrency": _provider_limits(),
         "contribute_fingerprints": _load_settings().get("contribute_fingerprints") is True,
     }
+
+
+@app.get("/api/provider-status")
+async def provider_status():
+    """Each provider's request budget: ready, waiting out a rate limit, or refusing a rejected key (R18)."""
+    clients = {"tpdb": tpdb, "stashdb": stashdb}
+    return {name: client.budget.status() if client is not None else {"state": provider_budget.STATE_NOT_CONFIGURED, "wait_seconds": 0}
+            for name, client in clients.items()}
 
 
 # ─── History Endpoints ─────────────────────────────────────────────────
@@ -3839,8 +4882,13 @@ async def get_history(limit: int = Query(50, ge=1, le=500)):
     # so a group straddling the `limit` window still counts correctly.
     group_counts: dict[str, int] = {}
     group_primary: dict[str, str] = {}
+    # Companions fold under the primary row, so after a partial revert that row
+    # must keep its button or the rest of the group could never be retried.
+    groups_with_work_left: set[str] = set()
     for e in history.entries:
         gid = e.group_id
+        if gid and history.is_revertible(e):
+            groups_with_work_left.add(gid)
         if gid and e.success and e.action in ("move", "copy", "hardlink", "symlink"):
             group_counts[gid] = group_counts.get(gid, 0) + 1
             group_primary.setdefault(gid, e.id)
@@ -3849,7 +4897,8 @@ async def get_history(limit: int = Query(50, ge=1, le=500)):
             {
                 "id": e.id,
                 "timestamp": e.timestamp,
-                "old_path": e.old_path,
+                # A sidecar's old_path is its internal backup, so the row names the sidecar.
+                "old_path": e.new_path if e.action in SIDECAR_ACTIONS else e.old_path,
                 "new_path": e.new_path,
                 "action": e.action,
                 "success": e.success,
@@ -3857,7 +4906,7 @@ async def get_history(limit: int = Query(50, ge=1, le=500)):
                 # Whether this row can be reverted (action + success). The actual
                 # filesystem state is checked at revert time, so we don't stat
                 # every path here (avoids 50 NAS stat calls per history open).
-                "revertible": history.is_revertible(e),
+                "revertible": history.is_revertible(e) or e.group_id in groups_with_work_left,
                 # Grouped rename info (F10): the UI folds companion rows into a
                 # "+N companions" chip on the primary (video) row.
                 "group_id": e.group_id,
@@ -3869,13 +4918,34 @@ async def get_history(limit: int = Query(50, ge=1, le=500)):
     }
 
 
+def _reconcile_catalog_after_revert(entry: HistoryEntry) -> None:
+    """Keep the catalog on the file's real path once a revert has succeeded."""
+    if entry.action in SIDECAR_ACTIONS:
+        return
+    if entry.action == "move":
+        catalog.move_path(entry.new_path, entry.old_path)
+        return
+    catalog.forget(entry.new_path)
+
+
+def _is_partial_group(results: list[tuple]) -> bool:
+    outcomes = {ok for _, ok, _ in results}
+    return outcomes == {True, False}
+
+
 @app.post("/api/history/undo")
 async def undo_rename():
     """
     Undo the last rename operation (most recent revertible *move*).
+    Copies and links are never touched here; per-row Revert handles those.
     Paths are confined to the allowed roots before any filesystem change.
     """
-    entry, group_results = history.undo_last(is_allowed=_is_allowed_path)
+    # to_thread: undoing a cross-filesystem move is a full file copy.
+    entry, group_results = await asyncio.to_thread(
+        history.undo_last, is_allowed=_is_allowed_path,
+        on_reverted=_reconcile_catalog_after_revert, guard=_revert_guard)
+    if entry is None and group_results:
+        return {"success": False, "code": CODE_BUSY, "error": PATH_BUSY_MESSAGE}
     if entry:
         resp = {
             "success": True,
@@ -3891,12 +4961,242 @@ async def undo_rename():
                 {"new_path": p, "ok": ok, "code": code}
                 for p, ok, code in group_results
             ]
+            resp["partial"] = _is_partial_group(group_results)
         return resp
     else:
         return {
             "success": False,
             "error": "No operations to undo"
         }
+
+
+# ── Saved review workspaces (R03) ────────────────────────────────────────────
+# The page's review — scan results, matches, alternatives, edits, selection and
+# order — saved so a refresh or restart does not throw it away.
+_REVIEW_STATE_MAX_BYTES = 64 * 1024 * 1024
+_REVIEW_NAME_MAX = 200
+_REVIEW_ID_LENGTH = 32
+REVIEW_STORE_MESSAGE = "Saved reviews are unavailable: their database could not be opened."
+REVIEW_TOO_LARGE_MESSAGE = "This review is too large to save."
+REVIEW_NOT_FOUND_MESSAGE = "This saved review no longer exists."
+REVIEW_CONFLICT_CODE = "revision_conflict"
+
+
+class ReviewState(BaseModel):
+    scan_path: str = ""
+    scanned_files: list[dict] = []
+    selected_scanned: list[int] = []
+    matched_results: list[dict] = []
+    selected_matches: list[int] = []
+    match_filter: str = "all"
+
+
+class ReviewCreateRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=_REVIEW_NAME_MAX)
+    state: ReviewState
+
+
+class ReviewSaveRequest(BaseModel):
+    revision: int
+    state: ReviewState
+
+
+def _reviews() -> ReviewSessionStore:
+    if _review_store is None:
+        raise HTTPException(status_code=503, detail=REVIEW_STORE_MESSAGE)
+    return _review_store
+
+
+def _review_id(session_id: str) -> str:
+    if len(session_id) != _REVIEW_ID_LENGTH or not session_id.isalnum():
+        raise HTTPException(status_code=400, detail="Invalid review id")
+    return session_id
+
+
+def _review_state(state: ReviewState) -> dict:
+    data = state.model_dump()
+    if len(json.dumps(data)) > _REVIEW_STATE_MAX_BYTES:
+        raise HTTPException(status_code=413, detail=REVIEW_TOO_LARGE_MESSAGE)
+    return data
+
+
+def _review_stale_paths(state: dict) -> list[str]:
+    """Files of a saved review that are gone or no longer the version it was made
+    for, so their saved decisions must not carry over. Paths outside the allowed
+    folders are reported stale without being looked at."""
+    entries = list(state.get("scanned_files") or [])
+    entries += [result.get("original") or {} for result in state.get("matched_results") or []]
+    stale: list[str] = []
+    seen: set[str] = set()
+    for entry in entries:
+        path = entry.get("path")
+        if not isinstance(path, str) or path in seen:
+            continue
+        seen.add(path)
+        file_path = Path(path)
+        if not _is_allowed_path(file_path) or not file_path.is_file() or _changed_since_scan(entry, file_path):
+            stale.append(path)
+    return stale
+
+
+@app.get("/api/review-sessions")
+async def list_review_sessions():
+    return {"sessions": await asyncio.to_thread(_reviews().list)}
+
+
+@app.post("/api/review-sessions")
+async def create_review_session(request: ReviewCreateRequest):
+    state = _review_state(request.state)
+    return await asyncio.to_thread(_reviews().create, request.name.strip(), state)
+
+
+@app.get("/api/review-sessions/{session_id}")
+async def get_review_session(session_id: str):
+    saved = await asyncio.to_thread(_reviews().get, _review_id(session_id))
+    if saved is None:
+        raise HTTPException(status_code=404, detail=REVIEW_NOT_FOUND_MESSAGE)
+    saved["stale"] = await asyncio.to_thread(_review_stale_paths, saved["state"])
+    return saved
+
+
+@app.put("/api/review-sessions/{session_id}")
+async def save_review_session(session_id: str, request: ReviewSaveRequest):
+    state = _review_state(request.state)
+    try:
+        return await asyncio.to_thread(_reviews().save, _review_id(session_id), request.revision, state)
+    except KeyError:
+        raise HTTPException(status_code=404, detail=REVIEW_NOT_FOUND_MESSAGE)
+    except RevisionConflict as conflict:
+        raise HTTPException(status_code=409, detail={"code": REVIEW_CONFLICT_CODE, "current": conflict.current})
+
+
+@app.delete("/api/review-sessions/{session_id}")
+async def delete_review_session(session_id: str):
+    if not await asyncio.to_thread(_reviews().delete, _review_id(session_id)):
+        raise HTTPException(status_code=404, detail=REVIEW_NOT_FOUND_MESSAGE)
+    return {"deleted": True}
+
+
+# ── Watched folders and the review inbox (R02) ───────────────────────────────
+# Arrivals in a watched folder wait in the inbox, once they have stopped
+# changing, until the user reviews them. See app/core/watchers.py.
+_WATCH_POLL_SECONDS = 30
+_WATCH_STABLE_SECONDS = 60      # unchanged this long = finished arriving
+_WATCH_MAX_FILES = 50_000       # per folder per poll
+WATCH_STORE_MESSAGE = "Watched folders are unavailable: their database could not be opened."
+WATCH_NOT_A_FOLDER_MESSAGE = "Not a folder that can be watched."
+WATCH_UNKNOWN_MESSAGE = "This folder is not being watched."
+
+
+class WatchRootRequest(BaseModel):
+    path: str
+
+
+class WatchPauseRequest(BaseModel):
+    path: str
+    paused: bool
+
+
+class InboxClaimRequest(BaseModel):
+    paths: list[str]
+
+
+def _watches() -> WatchStore:
+    if _watch_store is None:
+        raise HTTPException(status_code=503, detail=WATCH_STORE_MESSAGE)
+    return _watch_store
+
+
+def _organized_paths(paths: list[str]) -> set[str]:
+    """Files the app has already organized are not new arrivals (including its own renames)."""
+    return {path for path, state in catalog.get_states(paths).items() if state["organized"]}
+
+
+def _is_arrival_candidate(path: Path) -> bool:
+    return path.suffix.lower() in VIDEO_EXTENSIONS
+
+
+def _poll_watched_folders() -> None:
+    for root in _watch_store.roots():
+        try:
+            poll_root(_watch_store, root, is_media=_is_arrival_candidate, organized=_organized_paths,
+                      now=_time.time(), stable_seconds=_WATCH_STABLE_SECONDS, max_files=_WATCH_MAX_FILES)
+        except (OSError, sqlite3.Error) as error:
+            print(f"WARNING: could not check a watched folder: {error}")
+
+
+_watch_task: Optional[asyncio.Task] = None
+
+
+async def _watch_loop() -> None:
+    while True:
+        await asyncio.to_thread(_poll_watched_folders)
+        await asyncio.sleep(_WATCH_POLL_SECONDS)
+
+
+def _public_root(root: dict) -> dict:
+    return {key: root[key] for key in ("path", "paused", "status", "checked_at", "inbox")}
+
+
+@app.get("/api/watch")
+async def watch_status():
+    store = _watches()
+    roots = await asyncio.to_thread(store.roots)
+    return {"roots": [_public_root(root) for root in roots], "inbox": sum(root["inbox"] for root in roots)}
+
+
+@app.post("/api/watch/roots")
+async def add_watch_root(request: WatchRootRequest):
+    store = _watches()
+    root = Path(request.path).expanduser()
+    if not _is_allowed_path(root):
+        raise HTTPException(status_code=403, detail=FORBIDDEN_MESSAGE)
+    root = root.resolve()
+    device = root_device(root)
+    if device is None or not _is_allowed_path(root):
+        raise HTTPException(status_code=400, detail=WATCH_NOT_A_FOLDER_MESSAGE)
+    await asyncio.to_thread(store.add_root, str(root), device, _time.time())
+    await asyncio.to_thread(_poll_watched_folders)
+    return await watch_status()
+
+
+@app.post("/api/watch/roots/remove")
+async def remove_watch_root(request: WatchRootRequest):
+    if not await asyncio.to_thread(_watches().remove_root, request.path):
+        raise HTTPException(status_code=404, detail=WATCH_UNKNOWN_MESSAGE)
+    return await watch_status()
+
+
+@app.post("/api/watch/roots/pause")
+async def pause_watch_root(request: WatchPauseRequest):
+    if not await asyncio.to_thread(_watches().set_paused, request.path, request.paused):
+        raise HTTPException(status_code=404, detail=WATCH_UNKNOWN_MESSAGE)
+    return await watch_status()
+
+
+@app.get("/api/watch/inbox")
+async def watch_inbox():
+    return {"items": await asyncio.to_thread(_watches().inbox)}
+
+
+@app.post("/api/watch/inbox/claim")
+async def claim_inbox(request: InboxClaimRequest):
+    claimed = await asyncio.to_thread(_watches().claim, request.paths, _time.time())
+    return {"claimed": claimed}
+
+
+@app.get("/api/operations/interrupted")
+async def interrupted_operations():
+    """What the last stop cut short, per file: completed, pending or uncertain."""
+    if _operation_store is None:
+        return {"operations": []}
+    return {"operations": await asyncio.to_thread(_operation_store.interrupted_report)}
+
+
+@app.post("/api/operations/interrupted/acknowledge", status_code=204)
+async def acknowledge_interrupted_operations():
+    if _operation_store is not None:
+        await asyncio.to_thread(_operation_store.acknowledge_interrupted)
 
 
 class RevertRequest(BaseModel):
@@ -3913,12 +5213,14 @@ async def revert_history_entry(req: RevertRequest):
     undone by deleting the created file/link (the original is left untouched).
     Every path is validated against the allowed roots before any change.
 
-    NOTE: embedded container metadata and NFO sidecars written during the rename
-    are NOT removed — that step is not reversible. The UI states this.
+    NOTE: embedded container metadata is NOT removed — that step is not reversible.
+    NFO and poster writes are, through their own receipts. The UI states this.
 
     Returns {"success": bool, "code": str, "reverted"?: {...}} so the client can
     localise the outcome (codes: ok, not_revertible, already_reverted,
-    source_exists, forbidden, error).
+    source_exists, target_changed, source_missing, legacy_unverified, forbidden,
+    busy, error). A group also carries per-file outcomes and `partial`, true when only
+    some of its files came back.
     """
     entry = history.get_entry(req.id)
     if entry is None:
@@ -3927,11 +5229,15 @@ async def revert_history_entry(req: RevertRequest):
     # Grouped rename (F10): reverting any member restores the WHOLE set —
     # video first, then companions — with per-file outcome codes.
     if entry.group_id:
-        results = history.revert_group(entry.group_id, is_allowed=_is_allowed_path)
+        results = await asyncio.to_thread(
+            history.revert_group, entry.group_id, is_allowed=_is_allowed_path,
+            on_reverted=_reconcile_catalog_after_revert, guard=_revert_guard)
         any_ok = any(ok for _, ok, _ in results)
         # Representative code for the toast: ok when anything moved back,
         # otherwise the (common) blocking code, e.g. already_reverted.
-        codes = [code for _, ok, code in results if not ok]
+        # A member still blocked says more than one already back in place.
+        codes = sorted((code for _, ok, code in results if not ok),
+                       key=lambda blocked: blocked == "already_reverted")
         code = "ok" if any_ok else (codes[0] if codes else "error")
         return {
             "success": any_ok,
@@ -3939,9 +5245,12 @@ async def revert_history_entry(req: RevertRequest):
             "group": [
                 {"new_path": p, "ok": ok, "code": c} for p, ok, c in results
             ],
+            "partial": _is_partial_group(results),
         }
 
-    ok, code = history.revert_entry(entry, is_allowed=_is_allowed_path)
+    ok, code = await asyncio.to_thread(
+        history.revert_entry, entry, is_allowed=_is_allowed_path,
+        on_reverted=_reconcile_catalog_after_revert, guard=_revert_guard)
     resp: dict = {"success": ok, "code": code}
     if ok:
         resp["reverted"] = {
@@ -4431,6 +5740,12 @@ _match_cache_store = _JsonStore(_MATCH_CACHE_FILE, dict)
 # is the accepted risk of deferring: the rekey is lost and the file re-matches
 # on the next scan.
 atexit.register(_match_cache_store.flush)
+# Per-field choices and locks (R05), keyed like the cache by content so they
+# follow a file through renames; re-keyed with it after an embed. A user's
+# choices, so never evicted. See app/core/metadata_merge.py.
+_FIELD_CHOICES_FILE = DATA_DIR / "field_choices.json"
+_field_store = _JsonStore(_FIELD_CHOICES_FILE, dict)
+atexit.register(_field_store.flush)
 try:
     _MATCH_CACHE_MAX = int(os.getenv("AMM_MATCH_CACHE_MAX", "50000"))
 except ValueError:
@@ -4439,10 +5754,15 @@ if _MATCH_CACHE_MAX < 0:
     _MATCH_CACHE_MAX = 0   # 0 = unbounded
 
 
+def _scene_identity(scene: dict, source: str) -> dict:
+    """Which scene a decision is about: its provider and that provider's id."""
+    return {"source": str(source or ""), "scene_id": str((scene or {}).get("id") or "")}
+
+
 def _make_cache_entry(scene: dict, source: str, confidence, match_method=None,
                       confirmed: bool = False, coverage=None,
-                      match_fields=None) -> dict:
-    return {
+                      match_fields=None, alternatives=None, fingerprint=None) -> dict:
+    entry = {
         "scene": scene,
         "source": source,
         "confidence": confidence,
@@ -4452,8 +5772,27 @@ def _make_cache_entry(scene: dict, source: str, confidence, match_method=None,
         # …" note as a fresh match. Absent on legacy entries → handled on read.
         "coverage": coverage,
         "match_fields": match_fields or [],
+        # The other candidates, so a cache hit offers the same choices.
+        "alternatives": alternatives or [],
+        # What a fingerprint hit rested on (F15). Absent on older entries, which
+        # then show no more provenance than they recorded.
+        "fingerprint": fingerprint,
         "updated_at": _time.time(),
     }
+    if confirmed:
+        # A confirmation is about one scene. Keyed by content (the oshash), it
+        # names the scene too, so it can never pass to a different one (F13).
+        entry["decision"] = _scene_identity(scene, source)
+    return entry
+
+
+def _confirmed_decision(entry: Optional[dict]) -> Optional[dict]:
+    """The scene this entry's user confirmed, when that is known and still its scene."""
+    if not entry or not entry.get("user_confirmed") or not entry.get("decision"):
+        return None
+    if entry["decision"] != _scene_identity(entry.get("scene"), entry.get("source")):
+        return None
+    return entry["decision"]
 
 
 def _bound_match_cache(cache: dict) -> None:
@@ -4471,41 +5810,67 @@ def _bound_match_cache(cache: dict) -> None:
         i += 1
 
 
-def _match_cache_lookup(oshash: str, file_data: dict) -> Optional[dict]:
-    """Return a match-result dict from the cache for this oshash, or None."""
+def _match_cache_lookup(oshash: str, file_data: dict, source: str) -> Optional[dict]:
+    """Return a match-result dict from the cache for this oshash, or None.
+
+    A user's decision is the answer whichever provider was asked. An automatic
+    result answers only for the provider that produced it, so a cached TPDB guess
+    never stands in for a StashDB lookup.
+    """
     if not oshash:
         return None
     entry = _match_cache_store.get_key(oshash)
     if not entry or not entry.get("scene"):
         return None
-    return {
+    confirmed = _confirmed_decision(entry) is not None
+    # Confirmed before decisions recorded their scene: it may have been carried
+    # over from another scene by a re-match, so it is shown for checking.
+    unverified = bool(entry.get("user_confirmed")) and not confirmed
+    is_decision = confirmed or unverified
+    if not is_decision and entry.get("source") != source:
+        return None
+    result = {
         "original": file_data,
         "match": entry["scene"],
         "confidence": entry.get("confidence", 0),
-        "alternatives": [],
+        "alternatives": entry.get("alternatives") or [],
         "match_method": "cache",
         "cached": True,
-        "user_confirmed": bool(entry.get("user_confirmed")),
+        "match_source": entry.get("source"),
+        "fingerprint": entry.get("fingerprint"),
+        "user_confirmed": confirmed,
         "coverage": entry.get("coverage"),
         "match_fields": entry.get("match_fields", []),
     }
+    if unverified:
+        result["confirmation_unverified"] = True
+    return result
 
 
 def _match_cache_flush(updates: dict) -> None:
-    """Persist a batch of auto-match results in a SINGLE atomic write.
+    """Persist a batch of match results in a SINGLE atomic write.
 
-    Never downgrades a user-confirmed entry back to an auto one (keeps the
-    confirmed flag, just refreshes the snapshot). Called once per match run.
+    A new confirmation always wins. An automatic result never touches a user's
+    decision: for the same scene it only refreshes the stored copy and the
+    decision stays; for a different scene the decision stays exactly as it was
+    and the new scene is just this run's proposal. Called once per match run.
     """
+    _field_store.flush()   # snapshots refreshed during this run (R05)
     if not updates:
         return
 
     def _apply(cache: dict) -> bool:
         for oshash, entry in updates.items():
             existing = cache.get(oshash)
-            if existing and existing.get("user_confirmed"):
-                entry = {**entry, "user_confirmed": True}
-            cache[oshash] = entry
+            decided = existing and existing.get("user_confirmed")
+            if entry.get("user_confirmed") or not decided:
+                cache[oshash] = entry
+                continue
+            same_scene = (_scene_identity(entry["scene"], entry["source"])
+                          == _scene_identity(existing.get("scene"), existing.get("source")))
+            if same_scene:
+                cache[oshash] = {**entry, "user_confirmed": True,
+                                 **({"decision": existing["decision"]} if existing.get("decision") else {})}
         _bound_match_cache(cache)
         return True
 
@@ -4522,7 +5887,9 @@ def _match_cache_confirm(oshash: str, scene: dict, source: str, confidence=100.0
         return
 
     def _apply(cache: dict) -> bool:
-        cache[oshash] = _make_cache_entry(scene, source, confidence, confirmed=True)
+        existing = cache.get(oshash) or {}
+        cache[oshash] = _make_cache_entry(scene, source, confidence, confirmed=True,
+                                          alternatives=existing.get("alternatives"))
         _bound_match_cache(cache)
         return True
 
@@ -4552,6 +5919,16 @@ def _match_cache_rekey(old_oshash: Optional[str], new_oshash: str, *,
             del cache[old_oshash]
         _bound_match_cache(cache)
         return True
+
+    def _move_choices(store: dict) -> bool:
+        if old_oshash not in store:
+            return False
+        store[new_oshash] = store[old_oshash]
+        if delete_old:
+            del store[old_oshash]
+        return True
+
+    _field_store.mutate(_move_choices, defer=True)
 
     # Deferred: this runs once per embedded file and the whole cache is rewritten
     # on every write. _run_embed_phase / _run_manual_embed_job flush once the
@@ -5069,12 +6446,22 @@ async def write_nfo_endpoint(req: WriteNfoRequest):
         "url":          req.scene_data.get("url", ""),
         "fanart_url":   req.scene_data.get("fanart_url", ""),
     }
-    try:
-        write_nfo(file_path, meta)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"NFO write failed: {e}")
-
     nfo_path = file_path.with_suffix(".nfo")
+    owner = uuid.uuid4().hex
+    if not _path_claims.claim(owner, [file_path]):
+        raise HTTPException(status_code=409, detail=PATH_BUSY_MESSAGE)
+    try:
+        identities_before = _read_identities((nfo_path,))
+        try:
+            write_nfo(file_path, meta)
+        except ForeignSidecarLink as refused:
+            raise HTTPException(status_code=409, detail=str(refused))
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"NFO write failed: {e}")
+        history.record_rewrites(_rewrites_since(identities_before))
+    finally:
+        _path_claims.release(owner)
+
     return {"success": True, "nfo_path": str(nfo_path)}
 
 
@@ -5202,47 +6589,11 @@ def write_nfo(file_path: Path, metadata: dict) -> None:
     tree = ET.ElementTree(root)
     ET.indent(tree, space="  ")
     nfo_path = file_path.with_suffix(".nfo")
-    with open(nfo_path, "w", encoding="utf-8") as f:
-        f.write('<?xml version="1.0" encoding="UTF-8"?>\n')
-        tree.write(f, encoding="unicode", xml_declaration=False)
+    document = io.StringIO()
+    document.write('<?xml version="1.0" encoding="UTF-8"?>\n')
+    tree.write(document, encoding="unicode", xml_declaration=False)
+    _write_sidecar(nfo_path, document.getvalue().encode("utf-8"))
 
-
-# Containers FFmpeg cannot write to at all (read-only decoders).
-# For these we skip FFmpeg and rely entirely on the NFO sidecar.
-_FFMPEG_NO_WRITE_EXTS: frozenset[str] = frozenset({
-    ".rmvb", ".rm", ".ra", ".rv",   # RealMedia
-    ".nsv",                            # Nullsoft Streaming Video
-    ".roq",                            # id Software RoQ
-    ".amv",                            # AMV (proprietary MJPEG variant)
-    ".ifo",                            # DVD IFO (not a stream)
-    ".dif",                            # DV interchange (raw, no muxer)
-    ".hevc", ".h264", ".h265",         # Naked elementary streams
-    ".fli", ".flc",                    # FLIC animation
-})
-
-# Map file extensions to the output suffix FFmpeg should produce.
-# Keeps the same container where possible; deviates only when the default
-# muxer rejects common codecs (e.g. iPod muxer for .m4v rejects HEVC).
-_FFMPEG_OUT_SUFFIX: dict[str, str] = {
-    ".m4v":  ".mp4",   # iPod muxer → mp4 muxer (supports all codecs)
-    ".m4b":  ".mp4",
-    ".m4p":  ".mp4",
-    ".ogm":  ".ogv",   # ogm is read-only in FFmpeg; use ogv muxer
-    ".xvid": ".avi",
-    ".divx": ".avi",
-    ".trp":  ".ts",
-    ".tp":   ".ts",
-    ".mpe":  ".mpg",
-    ".m1v":  ".mpg",
-    ".m2v":  ".mpg",
-    ".dvr-ms": ".wmv",
-    ".wtv":  ".wmv",
-    ".3gpp": ".3gp",
-    ".3gpp2": ".3g2",
-    ".f4p":  ".f4v",
-    ".mk3d": ".mkv",
-    ".qt":   ".mov",
-}
 
 # Stall watchdog for the FFmpeg remux. FFmpeg writes a ``-progress`` block as it
 # muxes, so silence means the process is WEDGED (hung mount, dead pipe) — not
@@ -5285,7 +6636,7 @@ async def _run_ffmpeg_with_progress(cmd: list,
     stdout (progress lines) and stderr (errors) are read concurrently so
     neither pipe can fill up and deadlock the process.
     """
-    proc = await asyncio.create_subprocess_exec(
+    proc = await child_processes.spawn(
         *cmd,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
@@ -5366,13 +6717,12 @@ _COPY_PROGRESS_POLL_S = 0.2
 
 async def _copy_with_progress(src: Path, dst: Path, on_pct=None) -> None:
     """DATA copy (shutil.copyfile) in a worker thread while the async side
-    polls the destination's byte count — REAL copy-back progress. Metadata
-    (times/mode) is copied best-effort AFTERWARDS: shutil.copy2's copystat
-    step routinely fails on SMB/CIFS mounts — after the bytes had already
-    landed — which used to throw the whole copy into a progress-less
-    re-copy fallback (bars frozen at ~50%, double I/O). copyfile-first makes
-    progress unconditional and metadata failure a non-event. Raises only on
-    DATA copy failure."""
+    polls the destination's byte count — REAL copy-back progress. Data only:
+    shutil.copy2's copystat step routinely fails on SMB/CIFS mounts — after the
+    bytes had already landed — which used to throw the whole copy into a
+    progress-less re-copy fallback (bars frozen at ~50%, double I/O). Attributes
+    are also wrong to take from ``src`` here: it is a private staging file, and
+    the commit copies them from the original instead. Raises on copy failure."""
     total = await asyncio.to_thread(lambda: src.stat().st_size)
     task = asyncio.create_task(asyncio.to_thread(shutil.copyfile, str(src), str(dst)))
     try:
@@ -5392,10 +6742,6 @@ async def _copy_with_progress(src: Path, dst: Path, on_pct=None) -> None:
                 on_pct(max(0.0, min(1.0, done_b / total)))
     finally:
         await task   # propagate DATA copy errors to the caller
-    try:
-        await asyncio.to_thread(shutil.copystat, str(src), str(dst))
-    except OSError:
-        pass         # NAS without metadata support — bytes are what matter
     if on_pct:
         on_pct(1.0)
 
@@ -5491,8 +6837,7 @@ async def embed_metadata(file_path: Path, metadata: dict,
     Embed metadata into a video file using FFmpeg -codec copy (fast, no re-encode).
     Uses a temp file to avoid corrupting the original on failure.
 
-    Formats that FFmpeg cannot write are skipped silently — the caller always
-    writes a companion NFO sidecar which carries the metadata for those files.
+    Only reached for a container _container_write_problem accepted.
 
     This half owns STAGING ADMISSION — the remux needs room for a full copy of
     the source, so the job claims those bytes up front and waits for a slot
@@ -5508,10 +6853,6 @@ async def embed_metadata(file_path: Path, metadata: dict,
         description → description + synopsis tags
     """
     ext = file_path.suffix.lower()
-
-    # Formats FFmpeg cannot write: skip embedding, NFO sidecar will carry data.
-    if ext in _FFMPEG_NO_WRITE_EXTS:
-        return True, ""
 
     # Source size, stat'ed ONCE and off the loop (a stat on a sleeping NAS mount
     # must not block the event loop — F1 discipline). Feeds the staging claim
@@ -5544,7 +6885,7 @@ async def _embed_metadata_staged(file_path: Path, metadata: dict, ext: str,
     that final step, so every failure path above leaves it exactly as it was.
     """
     # Resolve the output suffix (same container where safe; remapped otherwise).
-    out_suffix = _FFMPEG_OUT_SUFFIX.get(ext, ext)
+    out_suffix = FFMPEG_OUT_SUFFIX.get(ext, ext)
 
     # Phase 1 — FFmpeg writes to the local staging dir (_EMBED_STAGING_DIR),
     # which lives on the Docker named volume (/data), NOT on the NAS/FUSE mount.
@@ -5553,9 +6894,10 @@ async def _embed_metadata_staged(file_path: Path, metadata: dict, ext: str,
     #     final verified copy-back, not for the entire re-mux pass.
     #   • No work files ever appear in the user's media library.
     #   • The original file is not touched until the final atomic replace.
-    #   • A crash leaves stale files in /data/embed-tmp, purged on next start.
+    #   • A crash leaves stale files in staging, reclaimed on next start.
     tmp_path: Optional[Path] = None
-    tmp_fd, tmp_str = tempfile.mkstemp(suffix=out_suffix, dir=_EMBED_STAGING_DIR)
+    tmp_fd, tmp_str = tempfile.mkstemp(
+        prefix=WORK_FILE_PREFIX, suffix=out_suffix, dir=_EMBED_STAGING_DIR)
     os.close(tmp_fd)
     tmp_path = Path(tmp_str)
 
@@ -5585,6 +6927,12 @@ async def _embed_metadata_staged(file_path: Path, metadata: dict, ext: str,
             progress_cb(_w_remux + p * (1.0 - _w_remux))
 
     try:
+        # The commit must only ever replace the file this remux read.
+        source_identity = FileIdentity.of(await asyncio.to_thread(os.lstat, file_path))
+        inventory = await asyncio.to_thread(_read_stream_inventory, file_path)
+        if inventory is None:
+            tmp_path.unlink(missing_ok=True)
+            return False, _STREAMS_UNREADABLE_MESSAGE
         # Staging is claimed and the probe is done — the remux starts here. This
         # also ends any _STAGE_WAITING the admission step reported.
         if stage_cb:
@@ -5593,20 +6941,16 @@ async def _embed_metadata_staged(file_path: Path, metadata: dict, ext: str,
             ffmpeg_path(), "-hide_banner", "-loglevel", "error", "-y",
             "-progress", "pipe:1", "-nostats",
             "-i", str(file_path),
-            # Map only video, audio, and subtitle streams (? = skip if absent).
-            # Deliberately excludes data/timecode streams (codec=none) that
-            # many MP4 muxers reject, causing "Invalid argument" header errors.
-            "-map", "0:v?",
-            "-map", "0:a?",
-            "-map", "0:s?",
+            *remux_stream_arguments(inventory, out_suffix),
             "-codec", "copy",
-            # "clear metadata" (Settings, default off): start from a blank
-            # slate instead of merging over the file's existing tags — for
-            # files that arrived with wrong/dated embedded metadata. -1 drops
-            # only GLOBAL container metadata; per-stream tags (audio/subtitle
-            # language) ride the mapped streams and are kept either way.
-            "-map_metadata", ("-1" if _effective_clear_metadata() else "0"),
         ]
+        # "clear metadata" (Settings, default off): start from a blank slate
+        # instead of merging over the file's existing tags — for files that
+        # arrived with wrong/dated embedded metadata.
+        if _effective_clear_metadata():
+            cmd.extend(await asyncio.to_thread(_clear_global_tags_args, file_path))
+        else:
+            cmd.extend(["-map_metadata", "0"])
 
         # Shared field→tag mapping (also used by the mkvpropedit / AtomicParsley
         # writers) so embedded metadata is identical whichever strategy runs.
@@ -5621,42 +6965,10 @@ async def _embed_metadata_staged(file_path: Path, metadata: dict, ext: str,
             return False, f"FFmpeg aborted during metadata embedding: {stderr_text}"
 
         if returncode != 0:
-            # If a subtitle codec is also unsupported in the container, retry
-            # with only video + audio streams (most permissive fallback).
-            if "not currently supported in container" in stderr_text or \
-               "Could not find tag for codec" in stderr_text:
-                tmp_path.unlink(missing_ok=True)
-                # Rebuild with video+audio only
-                cmd_va = [arg if arg not in ("0:s?",) else None for arg in cmd]
-                cmd_va = [a for a in cmd_va if a is not None]
-                # Replace the three -map entries with just v+a
-                try:
-                    map_start = cmd_va.index("-map")
-                except ValueError:
-                    return False, stderr_text
-                # Remove old map args and insert fresh ones
-                while "-map" in cmd_va:
-                    i = cmd_va.index("-map")
-                    cmd_va.pop(i)   # -map
-                    cmd_va.pop(i)   # its value
-                ins = cmd_va.index("-codec")
-                cmd_va[ins:ins] = ["-map", "0:v?", "-map", "0:a?"]
-                tmp_fd2, tmp_str2 = tempfile.mkstemp(suffix=out_suffix, dir=_EMBED_STAGING_DIR)
-                os.close(tmp_fd2)
-                tmp_path = Path(tmp_str2)
-                cmd_va[-1] = str(tmp_path)
-                returncode2, stderr_text2 = await _run_ffmpeg_with_progress(
-                    cmd_va, on_pct=_remux_pct, duration=duration,
-                    total_bytes=src_bytes)
-                if returncode2 is None:
-                    tmp_path.unlink(missing_ok=True)
-                    return False, f"FFmpeg aborted during metadata embedding: {stderr_text2}"
-                if returncode2 != 0:
-                    tmp_path.unlink(missing_ok=True)
-                    return False, stderr_text2
-            else:
-                tmp_path.unlink(missing_ok=True)
-                return False, stderr_text
+            tmp_path.unlink(missing_ok=True)
+            if any(error in stderr_text for error in _UNSUPPORTED_STREAM_ERRORS):
+                return False, _STREAMS_UNSUPPORTED_MESSAGE.format(container=out_suffix.lstrip("."))
+            return False, stderr_text
 
         # ── Three-phase commit ────────────────────────────────────────────────
         # Guard: empty output = silent FFmpeg failure (e.g. staging disk full).
@@ -5667,51 +6979,87 @@ async def _embed_metadata_staged(file_path: Path, metadata: dict, ext: str,
         except OSError:
             pass
 
-        import shutil as _shutil
+        output_inventory = await asyncio.to_thread(_read_stream_inventory, tmp_path)
+        if output_inventory is None:
+            tmp_path.unlink(missing_ok=True)
+            return False, _STREAMS_UNREADABLE_MESSAGE
+        problems = streams_not_kept(inventory, output_inventory)
+        if problems:
+            tmp_path.unlink(missing_ok=True)
+            return False, _STREAMS_NOT_KEPT_MESSAGE.format(details="; ".join(problems))
 
         # Phase 2: copy local staging temp → NAS staging temp.
         # The .amm_ prefix means the scan filter already ignores it.
         # Same-dir placement ensures Phase 3 is an intra-filesystem rename.
-        #
-        # Reported before the try so the fallback direct-overwrite path below is
-        # covered too: from here on every route crosses the network, which on a
-        # slow share is the half of the bar that appears to stall.
         if stage_cb:
             stage_cb(_STAGE_COPYING)
         nas_tmp: Optional[Path] = None
         try:
-            try:
-                nas_fd, nas_str = tempfile.mkstemp(
-                    prefix=".amm_", suffix=out_suffix, dir=file_path.parent
-                )
-                os.close(nas_fd)
-                nas_tmp = Path(nas_str)
-                # Threaded copy with live byte-count progress (50–100% of the
-                # underline bar). _copy_with_progress is copyfile-based, so the
-                # old copy/copyfile fallback chain (which reported NO progress
-                # and re-copied gigabytes after an SMB copystat failure) is gone.
-                await _copy_with_progress(tmp_path, nas_tmp, on_pct=_copy_pct)
+            nas_tmp = await asyncio.to_thread(create_sibling_temp, file_path, out_suffix)
+            # Threaded copy with live byte-count progress (50–100% of the
+            # underline bar).
+            await _copy_with_progress(tmp_path, nas_tmp, on_pct=_copy_pct)
+            staged_size = tmp_path.stat().st_size
 
-                # Phase 3: atomic replace — original only changes at this instant.
-                os.replace(str(nas_tmp), str(file_path))
-                nas_tmp = None  # consumed; nothing to clean up
-                return True, ""
+            def _seal_replacement() -> None:
+                verify_size(nas_tmp, staged_size)
+                copy_attributes(file_path, nas_tmp, replacing_source=True)
+                flush_to_disk(nas_tmp)
+            await asyncio.to_thread(_seal_replacement)
 
-            except OSError as _stage_err:
-                # NAS staging not possible (permissions, read-only share, …).
-                # Last-resort direct overwrite: original is at risk only during
-                # the copy window, but we must not silently discard the result.
-                if nas_tmp and nas_tmp.exists():
-                    nas_tmp.unlink(missing_ok=True)
-                await _copy_with_progress(tmp_path, file_path, on_pct=_copy_pct)
-                return True, ""
+            if not identity_matches(file_path, source_identity):
+                return False, ("The file changed while metadata was being written, "
+                               "so the newer version was left unchanged")
+
+            # Phase 3: atomic replace — original only changes at this instant.
+            os.replace(str(nas_tmp), str(file_path))
+            nas_tmp = None  # consumed; nothing to clean up
+            return True, ""
+        except OSError as commit_error:
+            # Never fall back to writing over the original: an interrupted copy
+            # would destroy the only good copy. NFO sidecars carry the metadata,
+            # and re-running the embed completes the job.
+            return False, f"Could not save the updated file; the original is unchanged: {commit_error}"
         finally:
+            # Also runs on cancellation, which `except OSError` does not see.
+            if nas_tmp:
+                nas_tmp.unlink(missing_ok=True)
             tmp_path.unlink(missing_ok=True)
 
+    except asyncio.CancelledError:
+        tmp_path.unlink(missing_ok=True)
+        raise
     except Exception as e:
         if tmp_path:
             tmp_path.unlink(missing_ok=True)
         return False, str(e)
+
+
+async def _read_mkv_tags(file_path: Path) -> Optional[str]:
+    """The file's current tags as XML, or None if it has none. Raises on failure,
+    because writing without having read would destroy what could not be read."""
+    descriptor, name = tempfile.mkstemp(
+        prefix=WORK_FILE_PREFIX, suffix=".xml", dir=_EMBED_STAGING_DIR)
+    os.close(descriptor)
+    output = Path(name)
+    try:
+        proc = await child_processes.spawn(
+            _mkvextract_path(), str(file_path), "tags", str(output),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            stdout_data, _ = await asyncio.wait_for(proc.communicate(),
+                                                    timeout=_MKV_TOOL_TIMEOUT_S)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            raise OSError("mkvextract timed out") from None
+        if proc.returncode not in _MKVTOOLNIX_OK_EXIT_CODES:
+            raise OSError(stdout_data.decode(errors="replace").strip() or "mkvextract failed")
+        return output.read_text(encoding="utf-8-sig") or None
+    finally:
+        output.unlink(missing_ok=True)
 
 
 async def embed_metadata_mkv(file_path: Path, metadata: dict) -> tuple[bool, str]:
@@ -5730,10 +7078,9 @@ async def embed_metadata_mkv(file_path: Path, metadata: dict) -> tuple[bool, str
         return False, "mkvpropedit not available"
 
     title = (metadata.get("title") or "").strip()
-    tags_xml = build_mkv_tags_xml(metadata)
 
     # Nothing to write → success no-op.
-    if not title and tags_xml is None:
+    if not title and build_mkv_tags_xml(metadata) is None:
         return True, ""
 
     cmd = [binary, str(file_path)]
@@ -5744,8 +7091,10 @@ async def embed_metadata_mkv(file_path: Path, metadata: dict) -> tuple[bool, str
 
     tags_tmp: Optional[Path] = None
     try:
+        tags_xml = merge_mkv_tags_xml(await _read_mkv_tags(file_path), metadata)
         if tags_xml is not None:
-            fd, tmp_str = tempfile.mkstemp(suffix=".xml", dir=_EMBED_STAGING_DIR)
+            fd, tmp_str = tempfile.mkstemp(
+                prefix=WORK_FILE_PREFIX, suffix=".xml", dir=_EMBED_STAGING_DIR)
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 fh.write('<?xml version="1.0" encoding="UTF-8"?>\n')
                 fh.write('<!DOCTYPE Tags SYSTEM "matroskatags.dtd">\n')
@@ -5753,13 +7102,14 @@ async def embed_metadata_mkv(file_path: Path, metadata: dict) -> tuple[bool, str
             tags_tmp = Path(tmp_str)
             cmd += ["--tags", f"global:{tags_tmp}"]
 
-        proc = await asyncio.create_subprocess_exec(
+        proc = await child_processes.spawn(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
         try:
-            _, stderr_data = await asyncio.wait_for(proc.communicate(), timeout=300)
+            _, stderr_data = await asyncio.wait_for(proc.communicate(),
+                                                    timeout=_MKV_TOOL_TIMEOUT_S)
         except asyncio.TimeoutError:
             proc.kill()
             await proc.wait()
@@ -5768,7 +7118,7 @@ async def embed_metadata_mkv(file_path: Path, metadata: dict) -> tuple[bool, str
         # mkvtoolnix exit codes: 0 = ok, 1 = warning(s) but changes were applied,
         # 2 = error/aborted.  Treat 0 and 1 as success so we don't trigger a
         # needless remux when the edit actually happened.
-        if proc.returncode not in (0, 1):
+        if proc.returncode not in _MKVTOOLNIX_OK_EXIT_CODES:
             return False, stderr_data.decode(errors="replace").strip() or "mkvpropedit failed"
         return True, ""
     except Exception as e:
@@ -5826,7 +7176,7 @@ async def embed_metadata_mp4(file_path: Path, metadata: dict) -> tuple[bool, str
         timeout = 600
 
     try:
-        proc = await asyncio.create_subprocess_exec(
+        proc = await child_processes.spawn(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -5864,8 +7214,22 @@ _EMBED_EXECUTORS = {
 _SELF_STAGING_STRATEGIES = frozenset({"remux"})
 
 
+def _link_status(path: Path) -> os.stat_result:
+    return os.lstat(path)
+
+
+def _has_shared_data(path: Path) -> bool:
+    """Whether writing to ``path`` would reach or sever another path's data."""
+    try:
+        status = _link_status(path)
+    except FileNotFoundError:
+        return False
+    return stat.S_ISLNK(status.st_mode) or status.st_nlink > 1
+
+
 async def _embed_for_mode(file_path: Path, metadata: dict, embed_mode: str,
-                          progress_cb=None, stage_cb=None) -> tuple[bool, str]:
+                          progress_cb=None, stage_cb=None,
+                          known_linked: bool = False) -> tuple[bool, str]:
     """
     Write embedded metadata according to embed_mode (never called for nfo_only).
 
@@ -5874,18 +7238,31 @@ async def _embed_for_mode(file_path: Path, metadata: dict, embed_mode: str,
     one succeeds. "smart" prefers a fast in-place edit (mkvpropedit for Matroska,
     AtomicParsley for MP4) and falls back to the FFmpeg remux; "embed" is remux
     only. The end state always matches "embed" because "remux" is the last step.
+
+    ``known_linked`` is for callers that just created a link: some network mounts
+    report a link count of 1 for a hardlink. A linked file is not written to, and
+    the result is ``(True, LINKED_FILE_NOTE)`` so the caller can show why.
     """
+    is_linked = known_linked or await asyncio.to_thread(_has_shared_data, file_path)
     plan = plan_embed(
         file_path.suffix.lower(),
         embed_mode,
-        has_mkvpropedit=bool(_mkvpropedit_path()),
+        # Reading tags first is what makes the edit safe, so both are required.
+        has_mkvpropedit=bool(_mkvpropedit_path() and _mkvextract_path()),
         has_atomicparsley=bool(_atomicparsley_path()),
         # In-place editors can't strip stale tags they don't know about, so
         # the clear-metadata setting routes every embedding mode to the remux.
         clear_metadata=_effective_clear_metadata(),
+        is_linked=is_linked,
     )
     if not plan:
-        return True, ""  # nothing to do (e.g. nfo_only) — safe no-op
+        # nfo_only asked for no container write, so there is nothing to explain.
+        return True, ("" if embed_mode == "nfo_only" else LINKED_FILE_NOTE)
+
+    # The remux is the universal fallback only for containers it can really write.
+    unsupported = await asyncio.to_thread(_container_write_problem, file_path)
+    if unsupported:
+        plan = [strategy for strategy in plan if strategy != "remux"]
 
     errors: list[str] = []
     for strategy in plan:
@@ -5896,11 +7273,567 @@ async def _embed_for_mode(file_path: Path, metadata: dict, embed_mode: str,
         if ok:
             return True, ""
         errors.append(f"{strategy}: {err}")
-    return False, "; ".join(errors)
+    if not unsupported:
+        return False, "; ".join(errors)
+    # Nothing was written. With an NFO that is a note on a finished file;
+    # without one the file got nothing, which is a failure.
+    if embed_mode in CONTAINER_ONLY_MODES:
+        return False, _CONTAINER_TAGS_FAILED_MESSAGE.format(reason=unsupported)
+    return True, _CONTAINER_TAGS_SKIPPED_NOTE.format(reason=unsupported)
+
+
+def _interrupted_manual_response(_items: list[dict]) -> dict:
+    raise HTTPException(status_code=409, detail=OPERATION_INTERRUPTED_MESSAGE)
+
+
+_OSHASH_PATTERN = re.compile(r"^[0-9a-f]{1,32}$")
+
+
+# ── Metadata-only batch updates (R08) ────────────────────────────────────────
+# Selected fields of selected files, without moving them: the preview and the
+# run come from the same plan, so what was shown is what is written.
+_PATCH_MAX_FILES = 500
+_PATCH_PROBE_TIMEOUT_S = 30
+PATCH_NFO_UNREADABLE = "Its NFO is not valid XML, so it was not changed."
+PATCH_NO_TAGS = "This file's container cannot be tagged"
+
+
+class PatchItem(BaseModel):
+    file_path: str
+    scene: dict
+
+
+class MetadataPatchRequest(BaseModel):
+    operation_id: Optional[str] = Field(default=None, pattern=OPERATION_ID_PATTERN)
+    items: list[PatchItem] = Field(..., min_length=1, max_length=_PATCH_MAX_FILES)
+    fields: list[str] = Field(..., min_length=1)
+    embed_mode: str
+
+    @field_validator("fields")
+    @classmethod
+    def patchable(cls, value: list[str]) -> list[str]:
+        unknown = set(value) - set(metadata_patch.PATCH_FIELDS)
+        if unknown:
+            raise ValueError(f"fields that cannot be patched: {', '.join(sorted(unknown))}")
+        return list(dict.fromkeys(value))
+
+    @field_validator("embed_mode")
+    @classmethod
+    def known_mode(cls, value: str) -> str:
+        return _validate_embed_mode(value)
+
+
+def _read_container_tags(path: Path) -> dict:
+    """What the file's container tags say about each patchable field."""
+    try:
+        probe = subprocess.run(
+            [ffprobe_path(), "-v", "error", "-show_entries", "format_tags", "-of", "json", str(path)],
+            capture_output=True, text=True, timeout=_PATCH_PROBE_TIMEOUT_S, stdin=subprocess.DEVNULL)
+        tags = json.loads(probe.stdout or "{}").get("format", {}).get("tags", {})
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+        tags = {}
+    return metadata_patch.tags_to_metadata(tags)
+
+
+def _locked_values(path: Path) -> dict:
+    """R05: fields locked for this file keep their value in any patch."""
+    record = _field_store.get_key(compute_oshash(path)) or {}
+    return {field: choice.get("value") for field, choice in record.get("choices", {}).items() if choice.get("locked")}
+
+
+def _container_strategy(path: Path, mode: str) -> str:
+    plan = plan_embed(path.suffix.lower(), mode,
+                      has_mkvpropedit=bool(_mkvpropedit_path() and _mkvextract_path()),
+                      has_atomicparsley=bool(_atomicparsley_path()),
+                      clear_metadata=_effective_clear_metadata(), is_linked=_has_shared_data(path))
+    return plan[0] if plan else "none"
+
+
+def _patch_plan_file(item: PatchItem, fields: list[str], mode: str) -> dict:
+    path = Path(item.file_path)
+    if not _is_allowed_path(path):
+        return {"path": str(path), "error": FORBIDDEN_MESSAGE}
+    if not path.is_file():
+        return {"path": str(path), "error": "File not found"}
+    proposed = {field: item.scene.get(field) for field in metadata_patch.PATCH_FIELDS}
+    locked = {field: value for field, value in _locked_values(path).items() if field in fields}
+    proposed.update(locked)
+    targets = {}
+    if mode not in CONTAINER_ONLY_MODES:
+        nfo_path = path.with_suffix(".nfo")
+        parsed = _parse_nfo(nfo_path) if nfo_path.exists() else {}
+        before = {field: (parsed or {}).get(field) for field in metadata_patch.PATCH_FIELDS}
+        after, changes = metadata_patch.patched(before, proposed, fields)
+        targets["nfo"] = {"exists": nfo_path.exists(), "unreadable": parsed is None,
+                          "before": before, "after": after, "changes": changes}
+    if mode != "nfo_only":
+        before = _read_container_tags(path)
+        after, changes = metadata_patch.patched(before, proposed, fields)
+        problem = _container_write_problem(path)
+        strategy = "none" if problem else _container_strategy(path, mode)
+        size = path.stat().st_size
+        writes = metadata_patch.remux_bytes_written(size) if changes and strategy == "remux" else 0
+        targets["tags"] = {"before": before, "after": after, "changes": changes, "strategy": strategy,
+                           "problem": problem, "size": size, "bytes_written": writes}
+    return {"path": str(path), "targets": targets, "locked": sorted(locked)}
+
+
+def _target_writes(target: dict) -> bool:
+    """Whether applying the plan writes this target: it changes, and it can be written."""
+    blocked = target.get("unreadable") or target.get("strategy") == "none"
+    return bool(target["changes"]) and not blocked
+
+
+def _patch_plan(req: MetadataPatchRequest) -> dict:
+    files = [_patch_plan_file(item, req.fields, req.embed_mode) for item in req.items]
+    changing = [f for f in files if any(_target_writes(target) for target in f.get("targets", {}).values())]
+    return {"files": files, "changing": len(changing),
+            "bytes_written": sum(f["targets"].get("tags", {}).get("bytes_written", 0) for f in changing)}
+
+
+def _patch_nfo_file(path: Path, target: dict, scene: dict) -> None:
+    """Rewrite only the selected fields of the file's NFO, recorded for undo."""
+    nfo_path = path.with_suffix(".nfo")
+    sidecars_before = _read_identities([nfo_path])
+    if target["exists"]:
+        document = metadata_patch.patch_nfo(nfo_path.read_text(encoding="utf-8"), target["after"], target["changes"])
+        _write_sidecar(nfo_path, document.encode("utf-8"))
+    else:
+        values = {field: target["after"][field] or ([] if field in ("performers", "tags") else "")
+                  for field in metadata_patch.PATCH_FIELDS}
+        write_nfo(path, {**values, "id": scene.get("id"), "source": scene.get("source")})
+    history.record_rewrites(_rewrites_since(sidecars_before))
+
+
+@app.post("/api/metadata-patch/plan")
+async def plan_metadata_patch(req: MetadataPatchRequest):
+    """The before/after of each selected field per file, and a remux's writes. Changes nothing."""
+    return await asyncio.to_thread(_patch_plan, req)
+
+
+@app.post("/api/metadata-patch/apply")
+async def apply_metadata_patch(req: MetadataPatchRequest):
+    """Write the plan: only changed fields, never a path. Container writes run as one embed job."""
+    if not all(_is_allowed_path(Path(item.file_path)) for item in req.items):
+        raise HTTPException(status_code=403, detail=FORBIDDEN_MESSAGE)
+    items = [{"source": item.file_path, "target": item.file_path, "action": ACTION_METADATA,
+              "state": STATE_INTENDED} for item in req.items]
+
+    async def work(operation_id: str, item_ids: list[int]) -> dict:
+        store = _operations()
+        plan = await asyncio.to_thread(_patch_plan, req)
+        results, embeds = [], []
+        for item, entry, item_id in zip(req.items, plan["files"], item_ids):
+            path = Path(entry["path"])
+            nfo = entry.get("targets", {}).get("nfo") or {}
+            tags = entry.get("targets", {}).get("tags") or {}
+            writes_tags = bool(tags) and _target_writes(tags)
+            if entry.get("error") or not (nfo.get("changes") or writes_tags):
+                state = STATE_FAILED if entry.get("error") else STATE_FINISHED
+                await asyncio.to_thread(store.set_state, [item_id], state, entry.get("error"))
+                results.append({"path": str(path), "changed": [], "error": entry.get("error"),
+                                "note": tags.get("problem") and f"{PATCH_NO_TAGS}: {tags['problem']}"})
+                continue
+            owner = f"{operation_id}:{item_id}"
+            if not _path_claims.claim(owner, [path]):
+                await asyncio.to_thread(store.set_state, [item_id], STATE_FAILED, PATH_BUSY_MESSAGE)
+                results.append({"path": str(path), "changed": [], "error": PATH_BUSY_MESSAGE})
+                continue
+            if nfo.get("changes"):
+                try:
+                    await asyncio.to_thread(_patch_nfo_file, path, nfo, item.scene)
+                except (ForeignSidecarLink, ET.ParseError, OSError) as error:
+                    message = PATCH_NFO_UNREADABLE if isinstance(error, ET.ParseError) else str(error)
+                    _path_claims.release(owner)
+                    await asyncio.to_thread(store.set_state, [item_id], STATE_FAILED, message)
+                    results.append({"path": str(path), "changed": [], "error": message})
+                    continue
+            results.append({"path": str(path), "changed": sorted(set(nfo.get("changes", [])) |
+                                                                 set(tags.get("changes", []) if writes_tags else []))})
+            if writes_tags:
+                embeds.append((path, tags["after"], owner, item_id))
+            else:
+                _path_claims.release(owner)
+                await asyncio.to_thread(store.set_state, [item_id], STATE_FINISHED)
+        embed_job_id = None
+        if embeds:
+            embed_job_id = uuid.uuid4().hex
+            _job_create(embed_job_id, len(embeds), kind="manual_embed")
+            for path, values, owner, item_id in embeds:
+                await asyncio.to_thread(store.set_state, [item_id], STATE_EMBEDDING)
+                old_oshash = await asyncio.to_thread(compute_oshash, path)
+                _start_tracked(_run_manual_embed_job(embed_job_id, path, values, req.embed_mode, old_oshash,
+                                                     {str(path): (owner, item_id)}))
+        return {"results": results, "embed_job_id": embed_job_id, "embedding": len(embeds)}
+
+    return await _run_once(req.operation_id, OPERATION_KIND_MANUAL, req, items, work,
+                           _interrupted_manual_response)
+
+
+# ─── Backup and restore (R11) ────────────────────────────────────────────
+
+_BACKUP_DATABASES = {"catalog.db": Catalog, "jobs.db": JobStore, "operations.db": OperationStore,
+                     "review_sessions.db": ReviewSessionStore, "watch.db": WatchStore}
+_BACKUP_JSON_STORES = {"user_tags.json": _user_tags_store, "known_sites.json": _known_sites_store,
+                       "match_cache.json": _match_cache_store, "field_choices.json": _field_store,
+                       "performer_aliases.json": _performer_aliases_store, "site_aliases.json": _site_aliases_store,
+                       "performer_images.json": _performer_images_store}
+_BACKUP_HISTORY = "history.json"
+_BACKUP_SETTINGS = "settings.json"
+_BACKUP_STORE_NAMES = frozenset({*_BACKUP_DATABASES, *_BACKUP_JSON_STORES, _BACKUP_HISTORY, _BACKUP_SETTINGS})
+_BACKUP_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\.zip$")
+_BACKUP_KIND_MANUAL = "backup"
+_BACKUP_KIND_UPLOADED = "uploaded"
+_BACKUP_KIND_BEFORE_RESTORE = "before-restore"
+_BACKUP_UPLOAD_MAX_BYTES = 4 * 1024 ** 3
+_NATIVE_ROOT_DEPTH = 3          # "/", "home", "<user>": a native install groups paths by home folder
+BACKUP_BUSY_MESSAGE = "Files are being changed right now. Wait until that has finished, then try again."
+BACKUP_NOT_FOUND_MESSAGE = "No backup with that name."
+BACKUP_TOO_LARGE_MESSAGE = "The file is larger than any backup this app makes."
+BACKUP_NEWER_SCHEMA_MESSAGE = "{store} was saved by a newer version of the app. Update the app first."
+BACKUP_STORE_DAMAGED_MESSAGE = "{store} in the backup is damaged."
+BACKUP_RESTORE_FAILED_MESSAGE = "The restore failed, so the state from before it was put back: {reason}"
+
+
+def _state_is_busy() -> bool:
+    """Whether any file change, embed or tracked work is in flight."""
+    running_jobs = any(not job.get("complete") for job in _embed_jobs.values())
+    return bool(_active_operations or _tracked_tasks or _path_claims.held() or running_jobs)
+
+
+def _backup_file(name: str) -> Path:
+    path = _STATE_BACKUP_DIR / name
+    if not _BACKUP_NAME.match(name) or not path.is_file():
+        raise HTTPException(status_code=404, detail=BACKUP_NOT_FOUND_MESSAGE)
+    return path
+
+
+def _new_backup_path(kind: str) -> Path:
+    _STATE_BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    return _STATE_BACKUP_DIR / f"{kind}-{_time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}.zip"
+
+
+def _create_backup(kind: str, include_secrets: bool) -> dict:
+    """Write a consistent copy of every state store to a new archive. A store that
+    was never saved goes in empty, so restoring the archive empties it too."""
+    destination = _new_backup_path(kind)
+    with tempfile.TemporaryDirectory(dir=_STATE_BACKUP_DIR) as work_folder:
+        work = Path(work_folder)
+        members = {}
+        for name in _BACKUP_DATABASES:
+            if (DATA_DIR / name).is_file():
+                backup.snapshot_database(DATA_DIR / name, work / name)
+                members[name] = work / name
+        for name, store in _BACKUP_JSON_STORES.items():
+            (work / name).write_text(json.dumps(store.get(), ensure_ascii=False), encoding="utf-8")
+            members[name] = work / name
+        if (DATA_DIR / _BACKUP_HISTORY).is_file():
+            shutil.copyfile(DATA_DIR / _BACKUP_HISTORY, work / _BACKUP_HISTORY)
+        else:
+            (work / _BACKUP_HISTORY).write_text("[]", encoding="utf-8")
+        members[_BACKUP_HISTORY] = work / _BACKUP_HISTORY
+        settings = _load_settings() if include_secrets else backup.without_secrets(_load_settings())
+        (work / _BACKUP_SETTINGS).write_text(json.dumps(settings, indent=2), encoding="utf-8")
+        members[_BACKUP_SETTINGS] = work / _BACKUP_SETTINGS
+        if _SIDECAR_BACKUP_DIR.is_dir():
+            for copy_file in sorted(_SIDECAR_BACKUP_DIR.iterdir()):
+                if copy_file.is_file() and backup.SIDECAR_NAME.match(copy_file.name):
+                    members[f"{backup.SIDECAR_FOLDER}/{copy_file.name}"] = copy_file
+        manifest = backup.write_archive(destination, members, {
+            "app_version": APP_VERSION, "created_at": _time.time(), "secrets_included": include_secrets,
+            "data_dir": str(DATA_DIR.resolve())})
+    return {"name": destination.name, **_backup_summary(manifest, destination)}
+
+
+def _backup_summary(manifest: dict, path: Path) -> dict:
+    return {"size": path.stat().st_size, "app_version": manifest.get("app_version"),
+            "created_at": manifest.get("created_at"), "secrets_included": bool(manifest.get("secrets_included"))}
+
+
+def _list_backups() -> list[dict]:
+    if not _STATE_BACKUP_DIR.is_dir():
+        return []
+    listed = []
+    for path in sorted(_STATE_BACKUP_DIR.glob("*.zip"), key=lambda found: found.stat().st_mtime, reverse=True):
+        try:
+            listed.append({"name": path.name, **_backup_summary(backup.read_manifest(path, _BACKUP_STORE_NAMES), path)})
+        except backup.ArchiveRefused as refused:
+            listed.append({"name": path.name, "size": path.stat().st_size, "problem": str(refused)})
+    return listed
+
+
+def _library_root(path: Path) -> Path:
+    containing = [root for root in ALLOWED_ROOTS if root in path.parents]
+    if containing and not _AMM_NATIVE:
+        return max(containing, key=lambda root: len(root.parts))
+    return Path(*path.parts[:_NATIVE_ROOT_DEPTH])
+
+
+def _recorded_paths(work: Path) -> list[str]:
+    """The media paths an archive's catalog and watched folders refer to."""
+    queries = {"catalog.db": "SELECT path FROM files", "watch.db": "SELECT path FROM roots"}
+    paths = []
+    for name, query in queries.items():
+        if (work / name).is_file():
+            with closing(sqlite3.connect(str(work / name))) as connection:
+                paths += [row[0] for row in connection.execute(query)]
+    return paths
+
+
+def _root_review(paths: list[str]) -> list[dict]:
+    counts = Counter(_library_root(Path(path)) for path in paths if path.startswith("/"))
+    return [{"path": str(root), "records": records, "present": root.is_dir(), "allowed": _is_allowed_path(root)}
+            for root, records in sorted(counts.items())]
+
+
+def _json_records(path: Path) -> Optional[int]:
+    if not path.is_file():
+        return None
+    try:
+        return len(json.loads(path.read_text(encoding="utf-8")))
+    except (json.JSONDecodeError, UnicodeDecodeError, TypeError):
+        return None
+
+
+def _check_extracted(work: Path) -> list[str]:
+    """Why the extracted archive cannot be restored here; empty when it can."""
+    problems = []
+    for name in _BACKUP_DATABASES:
+        archived = work / name
+        if not archived.is_file() or not (DATA_DIR / name).is_file():
+            continue
+        try:
+            newer = backup.schema_version(archived) > backup.schema_version(DATA_DIR / name)
+        except sqlite3.DatabaseError:
+            problems.append(BACKUP_STORE_DAMAGED_MESSAGE.format(store=name))
+            continue
+        if newer:
+            problems.append(BACKUP_NEWER_SCHEMA_MESSAGE.format(store=name))
+    for name, store in _BACKUP_JSON_STORES.items():
+        archived = work / name
+        if archived.is_file() and not isinstance(_read_json(archived), type(store.get())):
+            problems.append(BACKUP_STORE_DAMAGED_MESSAGE.format(store=name))
+    history_rows = _read_json(work / _BACKUP_HISTORY) if (work / _BACKUP_HISTORY).is_file() else []
+    try:
+        [HistoryEntry(**row) for row in history_rows]
+    except TypeError:
+        problems.append(BACKUP_STORE_DAMAGED_MESSAGE.format(store=_BACKUP_HISTORY))
+    if not isinstance(_read_json(work / _BACKUP_SETTINGS), dict):
+        problems.append(BACKUP_STORE_DAMAGED_MESSAGE.format(store=_BACKUP_SETTINGS))
+    return problems
+
+
+def _read_json(path: Path):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return None
+
+
+def _preview_backup(path: Path) -> dict:
+    """What restoring the archive would change. Changes nothing."""
+    with tempfile.TemporaryDirectory(dir=_STATE_BACKUP_DIR) as work_folder:
+        work = Path(work_folder)
+        manifest = backup.extract_archive(path, work, _BACKUP_STORE_NAMES)
+        problems = _check_extracted(work)
+        stores = []
+        for name in _BACKUP_DATABASES:
+            archived = backup.table_counts(work / name) if (work / name).is_file() and not problems else {}
+            current = backup.table_counts(DATA_DIR / name) if (DATA_DIR / name).is_file() else {}
+            stores += [{"store": f"{name} · {table}", "current": current.get(table, 0), "restored": archived.get(table, 0)}
+                       for table in sorted(set(archived) | set(current))]
+        for name in (*_BACKUP_JSON_STORES, _BACKUP_HISTORY):
+            stores.append({"store": name, "current": _json_records(DATA_DIR / name) or 0,
+                           "restored": _json_records(work / name) or 0})
+        sidecars = sum(1 for name in manifest["files"] if name.startswith(f"{backup.SIDECAR_FOLDER}/"))
+        return {"name": path.name, **_backup_summary(manifest, path), "current_version": APP_VERSION,
+                "stores": stores, "roots": _root_review(_recorded_paths(work)) if not problems else [],
+                "sidecar_copies": sidecars, "problems": problems, "busy": _state_is_busy()}
+
+
+def _replace_contents(cache, data) -> bool:
+    if isinstance(cache, dict):
+        cache.clear()
+        cache.update(data)
+    else:
+        cache[:] = data
+    return True
+
+
+def _apply_extracted(work: Path, manifest: dict) -> None:
+    for name, store_class in _BACKUP_DATABASES.items():
+        if (work / name).is_file():
+            store_class(work / name).close()    # brings an older copy up to this version's schema
+            backup.replace_database(work / name, DATA_DIR / name)
+    for name, store in _BACKUP_JSON_STORES.items():
+        if (work / name).is_file():
+            data = _read_json(work / name)
+            store.mutate(lambda cache: _replace_contents(cache, data))
+    if (work / _BACKUP_HISTORY).is_file():
+        rows = backup.remap_sidecar_backups(_read_json(work / _BACKUP_HISTORY),
+                                            str(Path(manifest.get("data_dir", "")) / backup.SIDECAR_FOLDER),
+                                            _SIDECAR_BACKUP_DIR)
+        history.replace_all(rows)
+    _save_settings(backup.restored_settings(_read_json(work / _BACKUP_SETTINGS), _load_settings()))
+    copies = [name for name in manifest["files"] if name.startswith(f"{backup.SIDECAR_FOLDER}/")]
+    if copies:
+        _SIDECAR_BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    for name in copies:
+        target = _SIDECAR_BACKUP_DIR / Path(name).name
+        if not target.exists():
+            shutil.copyfile(work / name, target)
+
+
+def _restore_from(path: Path) -> None:
+    with tempfile.TemporaryDirectory(dir=_STATE_BACKUP_DIR) as work_folder:
+        work = Path(work_folder)
+        manifest = backup.extract_archive(path, work, _BACKUP_STORE_NAMES)
+        _apply_extracted(work, manifest)
+
+
+def _restore_backup(path: Path) -> dict:
+    """Restore the archive's state, after saving the current state to roll back to."""
+    global tpdb, stashdb
+    if _state_is_busy():
+        raise HTTPException(status_code=409, detail=BACKUP_BUSY_MESSAGE)
+    with tempfile.TemporaryDirectory(dir=_STATE_BACKUP_DIR) as work_folder:
+        work = Path(work_folder)
+        manifest = backup.extract_archive(path, work, _BACKUP_STORE_NAMES)
+        problems = _check_extracted(work)
+        if problems:
+            raise HTTPException(status_code=422, detail=" ".join(problems))
+        settings_before = _load_settings()
+        rollback = _create_backup(_BACKUP_KIND_BEFORE_RESTORE, include_secrets=False)
+        try:
+            _apply_extracted(work, manifest)
+        except Exception as error:
+            _restore_from(_STATE_BACKUP_DIR / rollback["name"])
+            _save_settings(settings_before)
+            raise HTTPException(status_code=500,
+                                detail=BACKUP_RESTORE_FAILED_MESSAGE.format(reason=error)) from error
+    tpdb, stashdb = _init_tpdb(), _init_stashdb()
+    return {"restored": path.name, "rollback": rollback["name"]}
+
+
+class BackupRequest(BaseModel):
+    include_secrets: bool = False
+
+
+class BackupNameRequest(BaseModel):
+    name: str
+
+
+# ponytail: backup and restore run on the event loop, so no other request can
+# change state halfway through. That holds the server for as long as the copy
+# takes — seconds for state-sized data; move to a thread behind a state lock
+# if sidecar copies ever make it slow.
+@app.get("/api/backups")
+async def list_backups():
+    return {"backups": _list_backups(), "busy": _state_is_busy()}
+
+
+@app.post("/api/backups")
+async def create_backup(req: BackupRequest):
+    """Back up the app's state. API keys only when asked for."""
+    if _state_is_busy():
+        raise HTTPException(status_code=409, detail=BACKUP_BUSY_MESSAGE)
+    return _create_backup(_BACKUP_KIND_MANUAL, req.include_secrets)
+
+
+@app.get("/api/backups/{name}")
+async def download_backup(name: str):
+    return FileResponse(str(_backup_file(name)), media_type="application/zip", filename=name)
+
+
+@app.post("/api/backups/upload")
+async def upload_backup(request: Request):
+    """Store an uploaded archive beside the others, once it reads as a backup."""
+    destination = _new_backup_path(_BACKUP_KIND_UPLOADED)
+    partial = destination.with_name(destination.name + ".partial")
+    try:
+        received = 0
+        with open(partial, "xb") as stream:
+            async for chunk in request.stream():
+                received += len(chunk)
+                if received > _BACKUP_UPLOAD_MAX_BYTES:
+                    raise HTTPException(status_code=413, detail=BACKUP_TOO_LARGE_MESSAGE)
+                stream.write(chunk)
+        try:
+            manifest = backup.read_manifest(partial, _BACKUP_STORE_NAMES)
+        except backup.ArchiveRefused as refused:
+            raise HTTPException(status_code=422, detail=str(refused)) from None
+        os.replace(partial, destination)
+    finally:
+        partial.unlink(missing_ok=True)
+    return {"name": destination.name, **_backup_summary(manifest, destination)}
+
+
+@app.post("/api/backups/preview")
+async def preview_backup(req: BackupNameRequest):
+    try:
+        return _preview_backup(_backup_file(req.name))
+    except backup.ArchiveRefused as refused:
+        raise HTTPException(status_code=422, detail=str(refused)) from None
+
+
+@app.post("/api/backups/delete")
+async def delete_backup(req: BackupNameRequest):
+    """Remove one backup the user chose to remove."""
+    _backup_file(req.name).unlink()
+    return {"deleted": req.name}
+
+
+@app.post("/api/backups/restore")
+async def restore_backup(req: BackupNameRequest):
+    try:
+        return _restore_backup(_backup_file(req.name))
+    except backup.ArchiveRefused as refused:
+        raise HTTPException(status_code=422, detail=str(refused)) from None
+
+
+@app.get("/api/field-choices/{oshash}")
+async def get_field_choices(oshash: str):
+    """A file's per-field choices, locks, provider snapshots and history (R05).
+    Keyed by content hash, so a renamed file keeps them."""
+    if not _OSHASH_PATTERN.match(oshash):
+        raise HTTPException(status_code=400, detail="Invalid content hash")
+    record = await asyncio.to_thread(_field_store.get_key, oshash) or {}
+    return {"choices": record.get("choices", {}), "snapshots": record.get("snapshots", {}),
+            "history": record.get("history", {})}
 
 
 @app.post("/api/save-manual-metadata")
-async def save_manual_metadata(req: ManualMetadataRequest, background_tasks: BackgroundTasks):
+async def save_manual_metadata(req: ManualMetadataRequest):
+    """Run one manual save at most once, with its files held until the last write."""
+    if not _is_allowed_path(Path(req.file_path)):
+        raise HTTPException(status_code=403, detail="Path not in an allowed media directory")
+    items = [{"source": req.file_path, "target": req.file_path, "action": ACTION_METADATA,
+              "state": STATE_INTENDED}]
+
+    async def work(operation_id: str, item_ids: list[int]) -> dict:
+        if not _path_claims.claim(operation_id, [Path(req.file_path)]):
+            raise HTTPException(status_code=409, detail=PATH_BUSY_MESSAGE)
+        if req.embed_mode in CONTAINER_ONLY_MODES and Path(req.file_path).exists():
+            unsupported = await asyncio.to_thread(_container_write_problem, Path(req.file_path))
+            if unsupported:
+                _path_claims.release(operation_id)
+                raise HTTPException(status_code=422,
+                                    detail=_CONTAINER_REFUSED_MESSAGE.format(reason=unsupported))
+        try:
+            response = await _save_manual_claimed(req, operation_id, item_ids[0])
+        except BaseException:
+            _path_claims.release(operation_id)
+            raise
+        if not response["embed_job_id"]:
+            await asyncio.to_thread(_operations().set_state, item_ids, STATE_FINISHED)
+            _path_claims.release(operation_id)
+        return response
+
+    return await _run_once(req.operation_id, OPERATION_KIND_MANUAL, req, items, work,
+                           _interrupted_manual_response)
+
+
+async def _save_manual_claimed(req: ManualMetadataRequest, operation_id: str, item_id: int) -> dict:
     """
     Persist manually entered metadata.
 
@@ -5936,6 +7869,7 @@ async def save_manual_metadata(req: ManualMetadataRequest, background_tasks: Bac
     # policy, same companion handling, same history entry for undo).
     renamed = False
     rename_note = None
+    companion_outcomes: list[dict] = []
     if req.rename and req.template:
         scene_for_tmpl = {
             "title": req.title, "site": req.site or "", "performers": req.performers,
@@ -5952,20 +7886,49 @@ async def save_manual_metadata(req: ManualMetadataRequest, background_tasks: Bac
                                 detail="Rename target not in an allowed media directory")
         if target != file_path:
             resolved, skip_code, _coll = resolve_collision(
-                file_path, target, req.on_conflict, set())
+                file_path, target, req.on_conflict, _path_claims.held())
+            planned_companions = plan_companions(file_path, resolved) if resolved else []
             if resolved is None:
                 rename_note = skip_code or "target exists — rename skipped"
+            elif not _path_claims.claim(operation_id, [
+                    resolved, *chain.from_iterable(planned_companions)]):
+                rename_note = PATH_BUSY_MESSAGE
             else:
+                store = _operations()
+                source_identity = file_identity(file_path)
+                group_id = uuid.uuid4().hex[:12]
+                rename_item = await asyncio.to_thread(store.add_item, operation_id, {
+                    "primary": False, "source": str(file_path), "action": ACTION_MOVE})
+                companion_items = await asyncio.to_thread(
+                    store.intend, rename_item, str(resolved), group_id, source_identity,
+                    [{"source": str(source), "target": str(destination),
+                      "identity": file_identity(source)}
+                     for source, destination in planned_companions])
                 result = await asyncio.to_thread(
-                    execute_rename_with_companions, file_path, resolved, RenameAction.MOVE)
+                    execute_rename_with_companions, file_path, resolved, RenameAction.MOVE,
+                    _is_allowed_path, source_identity, planned_companions)
+                moved_items = [rename_item, *(
+                    companion_items[str(companion.old_path)]
+                    for companion in result.companions if companion.success)]
                 if result.success:
+                    await asyncio.to_thread(store.set_state, moved_items, STATE_COMMITTED)
                     try:
-                        history.add_entries([(file_path, resolved, "move", True)])
+                        if not result.no_op:
+                            history.add_entries([
+                                (file_path, resolved, "move", True, None, group_id,
+                                 result.result_identity),
+                                *((companion.old_path, companion.new_path, "move", True, None,
+                                   group_id, companion.result_identity)
+                                  for companion in result.companions if companion.success),
+                            ])
                     except Exception:
                         pass
+                    companion_outcomes = _companion_outcomes(result)
+                    await asyncio.to_thread(store.set_state, moved_items, STATE_FINISHED)
                     file_path = resolved
                     renamed = True
                 else:
+                    await asyncio.to_thread(store.set_state, moved_items, STATE_FAILED, result.error)
                     rename_note = result.error or "rename failed"
 
     metadata = {
@@ -5996,6 +7959,8 @@ async def save_manual_metadata(req: ManualMetadataRequest, background_tasks: Bac
     # sidecar (.nfo / -poster.jpg), so the whole sidecar path below is gated.
     write_sidecar = req.embed_mode not in ("embed_only", "remux_only")
 
+    sidecars_before = _read_identities(_embed_written_paths(file_path)[1:])
+
     # ── Preferred thumbnail → poster (cheap local copies) ───────────────────
     # Done BEFORE the NFO write so the NFO can reference the poster. The
     # DATA_DIR/…/selected.jpg copy is AMM's own UI preview (always kept); the
@@ -6012,7 +7977,7 @@ async def save_manual_metadata(req: ManualMetadataRequest, background_tasks: Bac
             if write_sidecar:
                 try:
                     poster_dest = file_path.with_name(file_path.stem + "-poster.jpg")
-                    shutil.copy2(source_thumb, poster_dest)
+                    _write_sidecar(poster_dest, source_thumb.read_bytes())
                     metadata["poster_path"] = poster_dest.name
                 except Exception as poster_err:
                     # Never fail the save because the poster copy failed (e.g. a
@@ -6022,12 +7987,15 @@ async def save_manual_metadata(req: ManualMetadataRequest, background_tasks: Bac
     # ── Cover art from the provider (F3 parity) ─────────────────────────────
     # When no local frame was chosen, fetch the scene's poster next to the file
     # so the NFO can reference it — the batch rename path has done this since
-    # F3; manual saves previously dropped the art on the floor. _download_poster
-    # is SSRF-hardened (scheme allowlist, no redirects, image/*, size cap).
+    # F3; manual saves previously dropped the art on the floor. The fetch only
+    # reaches public addresses and caps the size as it reads (F29); when it is
+    # skipped the response says why.
+    poster_note = None
     if (write_sidecar and _FETCH_POSTERS and req.poster_url
             and "poster_path" not in metadata):
         poster_dest = file_path.with_name(file_path.stem + "-poster.jpg")
-        if await _download_poster(req.poster_url, poster_dest):
+        poster_note = await _fetch_poster(req.poster_url, poster_dest)
+        if poster_note is None:
             metadata["poster_path"] = poster_dest.name
 
     # ── Fast path: NFO sidecar (tiny local XML) ─────────────────────────────
@@ -6037,13 +8005,16 @@ async def save_manual_metadata(req: ManualMetadataRequest, background_tasks: Bac
     if write_sidecar:
         try:
             write_nfo(file_path, metadata)
+        except ForeignSidecarLink as refused:
+            raise HTTPException(status_code=409, detail=str(refused))
         except Exception as nfo_err:
             raise HTTPException(status_code=500, detail=f"Failed to write metadata sidecar: {nfo_err}")
+    history.record_rewrites(_rewrites_since(sidecars_before))
 
     # Pre-embed content hash (F6): used for the user-confirm below AND passed to
     # the background embed job so it can re-key the cache entry once the
-    # container write changes the file's bytes. Background tasks run after the
-    # response, so the confirm always lands under this hash first.
+    # container write changes the file's bytes. The job cannot start before this
+    # handler next waits, so the confirm always lands under this hash first.
     try:
         pre_oshash = compute_oshash(file_path)
     except Exception:
@@ -6056,10 +8027,15 @@ async def save_manual_metadata(req: ManualMetadataRequest, background_tasks: Bac
     if req.embed_mode != "nfo_only":
         embed_job_id = uuid.uuid4().hex
         _job_create(embed_job_id, 1, kind="manual_embed")
-        background_tasks.add_task(
-            _run_manual_embed_job, embed_job_id, file_path, metadata,
-            req.embed_mode, pre_oshash,
-        )
+        await asyncio.to_thread(_operations().set_state, [item_id], STATE_EMBEDDING)
+        _start_tracked(_run_manual_embed_job(
+            embed_job_id, file_path, metadata, req.embed_mode, pre_oshash,
+            {str(file_path): (operation_id, item_id)},
+        ))
+
+    # R05: the editor's per-field choices, recorded against the values saved.
+    if pre_oshash and req.field_choices is not None:
+        _record_field_choices(pre_oshash, req, metadata)
 
     # A manual save is the strongest "this is the right scene" signal — record it
     # as a user-confirmed match so a future re-scan trusts it (D3). Best-effort;
@@ -6113,6 +8089,8 @@ async def save_manual_metadata(req: ManualMetadataRequest, background_tasks: Bac
         "new_path":      str(file_path),
         "renamed":       renamed,
         "rename_note":   rename_note,
+        "poster_note":   poster_note,
+        "companions":    companion_outcomes,
     }
 
 
@@ -6214,3 +8192,74 @@ def _tool_health() -> dict:
     }
     _tool_health_cache.update(at=now, data=data)
     return data
+
+
+# Support report (F24): which tool copies run, and whether they are the ones the
+# build shipped. Kept off /api/health, which answers without a token.
+_BUILD_MANIFEST_NAME = "build-manifest.json"
+_BUNDLED_TOOL_VARIABLES = ("AMM_FFMPEG", "AMM_FFPROBE", "AMM_MKVPROPEDIT", "AMM_MKVEXTRACT", "AMM_ATOMICPARSLEY")
+_TOOL_RESOLVERS = {
+    "ffmpeg": lambda: shutil.which(ffmpeg_path()),
+    "ffprobe": lambda: shutil.which(ffprobe_path()),
+    "mkvpropedit": _mkvpropedit_path,
+    "mkvextract": _mkvextract_path,
+    "atomicparsley": _atomicparsley_path,
+}
+_BUILD_FIELDS = ("target", "arch", "app_version", "python", "requirements_lock_sha256")
+ORIGIN_SHIPPED = "shipped"            # the exact binary the build recorded
+ORIGIN_NOT_SHIPPED = "not-shipped"    # another copy: a system fallback or a replaced file
+ORIGIN_UNRECORDED = "unrecorded"      # no build manifest to compare with
+ORIGIN_MISSING = "missing"
+
+
+def _read_build_manifest() -> Optional[dict]:
+    """The manifest the build wrote: next to the app in Docker, beside the bundled
+    tools in the desktop packages. None when this copy was not built that way."""
+    candidates = [Path(__file__).resolve().parent.parent / _BUILD_MANIFEST_NAME]
+    candidates += [Path(os.environ[name]).parent.parent / _BUILD_MANIFEST_NAME
+                   for name in _BUNDLED_TOOL_VARIABLES if os.environ.get(name)]
+    for candidate in candidates:
+        if candidate.is_file():
+            return json.loads(candidate.read_text(encoding="utf-8"))
+    return None
+
+
+@functools.lru_cache(maxsize=32)
+def _tool_fingerprint(binary: str, tool: str, size: int, modified_ns: int) -> tuple:
+    """Version and checksum of one binary; size and mtime key the cache."""
+    return tool_version(binary, tool), file_sha256(real_binary(binary))
+
+
+def _tool_origin(checksum: Optional[str], record: Optional[dict]) -> str:
+    if checksum is None:
+        return ORIGIN_MISSING
+    if record is None:
+        return ORIGIN_UNRECORDED
+    return ORIGIN_SHIPPED if checksum == record.get("sha256") else ORIGIN_NOT_SHIPPED
+
+
+def _tool_report() -> dict:
+    manifest = _read_build_manifest()
+    shipped = manifest.get("tools", {}) if manifest else None
+    tools = {}
+    for tool, resolve in _TOOL_RESOLVERS.items():
+        binary = resolve()
+        version, checksum = None, None
+        if binary:
+            status = os.stat(real_binary(binary))
+            version, checksum = _tool_fingerprint(binary, tool, status.st_size, status.st_mtime_ns)
+        record = shipped.get(tool, {}) if shipped is not None else None
+        tools[tool] = {
+            "available": binary is not None,
+            "version": version,
+            "shipped_as": record.get("source") if record is not None else None,
+            "origin": _tool_origin(checksum, record),
+        }
+    build = {field: manifest.get(field) for field in _BUILD_FIELDS} if manifest else None
+    return {"build": build, "tools": tools}
+
+
+@app.get("/api/tools")
+async def tool_report():
+    """Each external tool's version and whether it is the copy the build shipped."""
+    return await asyncio.to_thread(_tool_report)

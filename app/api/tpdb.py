@@ -9,6 +9,8 @@ from dataclasses import dataclass, field
 from typing import Optional
 from datetime import datetime
 
+from app.core.provider_budget import LookupErrors, ProviderBudget, describe, error_kind
+
 
 API_BASE = "https://api.theporndb.net"
 IMAGE_BASE = "https://cdn.theporndb.net"
@@ -92,22 +94,6 @@ class TPDBSite:
     logo_url: Optional[str] = None
 
 
-def _classify_http_error(e: Exception) -> str:
-    """Map an httpx error to a user-meaningful kind: auth | rate_limit | network.
-
-    Lets the caller distinguish "the provider call failed" from "the scene is
-    not in the database" (F15) — without ever surfacing raw exception text
-    (which can echo URLs/headers) to the client.
-    """
-    resp = getattr(e, "response", None)
-    if resp is not None:
-        if resp.status_code in (401, 403):
-            return "auth"
-        if resp.status_code == 429:
-            return "rate_limit"
-    return "network"
-
-
 class TPDBClient:
     """
     ThePornDB API client.
@@ -115,15 +101,16 @@ class TPDBClient:
     Requires TPDB_API_KEY environment variable.
     """
 
+    # Kind of the most recent lookup failure (auth/rate_limit/network), None
+    # after a clean call; reset on entry to each lookup. Kept per asyncio task
+    # (R18), so a failure in one file's lookup never labels another's (F15).
+    last_error = LookupErrors("tpdb")
+
     def __init__(self, api_key: Optional[str] = None):
         """Initialize TPDB client with API key."""
         self.api_key = api_key or os.getenv("TPDB_API_KEY")
-        # Kind of the most recent lookup failure (auth/rate_limit/network),
-        # None after a clean call. Reset on ENTRY to each lookup (not "cleared
-        # after read") so a stale flag can't mislabel a later success; with
-        # concurrent lookups a cross-task read is possible but harmless — the
-        # classified conditions (bad key, rate limit) are global anyway (F15).
-        self.last_error: Optional[str] = None
+        # Every request goes through one budget, shared by all match runs (R18).
+        self.budget = ProviderBudget()
         if not self.api_key:
             raise ValueError(
                 "TPDB API key required. Set TPDB_API_KEY environment variable "
@@ -143,6 +130,11 @@ class TPDBClient:
     async def close(self):
         """Close the HTTP client."""
         await self._client.aclose()
+
+    async def _get(self, path: str, params: Optional[dict] = None) -> httpx.Response:
+        """A GET through the budget; the same GET already in flight is not sent twice."""
+        key = (path, tuple(sorted((params or {}).items())))
+        return await self.budget.request(lambda: self._client.get(path, params=params), key=key)
     
     async def search_scene(
         self, 
@@ -169,7 +161,7 @@ class TPDBClient:
 
         self.last_error = None
         try:
-            resp = await self._client.get("/scenes", params=params)
+            resp = await self._get("/scenes", params)
             resp.raise_for_status()
             data = resp.json()
             
@@ -179,8 +171,8 @@ class TPDBClient:
             
             return results
         except httpx.HTTPError as e:
-            self.last_error = _classify_http_error(e)
-            print(f"TPDB API error ({self.last_error}): {e}")
+            self.last_error = error_kind(e)
+            print(f"TPDB API error ({self.last_error}): {describe(e)}")
             return []
     
     async def parse_filename(self, filename: str) -> Optional[TPDBScene]:
@@ -200,7 +192,7 @@ class TPDBClient:
 
         self.last_error = None
         try:
-            resp = await self._client.get("/scenes", params=params)
+            resp = await self._get("/scenes", params)
             resp.raise_for_status()
             data = resp.json()
             
@@ -209,8 +201,8 @@ class TPDBClient:
                 return self._parse_scene(items[0])
             return None
         except httpx.HTTPError as e:
-            self.last_error = _classify_http_error(e)
-            print(f"TPDB parse error ({self.last_error}): {e}")
+            self.last_error = error_kind(e)
+            print(f"TPDB parse error ({self.last_error}): {describe(e)}")
             return None
     
     async def get_scene(self, scene_id: str) -> Optional[TPDBScene]:
@@ -225,13 +217,13 @@ class TPDBClient:
         """
         self.last_error = None
         try:
-            resp = await self._client.get(f"/scenes/{scene_id}")
+            resp = await self._get(f"/scenes/{scene_id}")
             resp.raise_for_status()
             data = resp.json()
             return self._parse_scene(data.get("data", {}))
         except httpx.HTTPError as e:
-            self.last_error = _classify_http_error(e)
-            print(f"TPDB get scene error ({self.last_error}): {e}")
+            self.last_error = error_kind(e)
+            print(f"TPDB get scene error ({self.last_error}): {describe(e)}")
             return None
     
     async def search_performer(self, name: str) -> list[TPDBPerformer]:
@@ -248,7 +240,7 @@ class TPDBClient:
 
         self.last_error = None
         try:
-            resp = await self._client.get("/performers", params=params)
+            resp = await self._get("/performers", params)
             resp.raise_for_status()
             data = resp.json()
             
@@ -258,8 +250,8 @@ class TPDBClient:
             
             return results
         except httpx.HTTPError as e:
-            self.last_error = _classify_http_error(e)
-            print(f"TPDB performer search error ({self.last_error}): {e}")
+            self.last_error = error_kind(e)
+            print(f"TPDB performer search error ({self.last_error}): {describe(e)}")
             return []
     
     async def search_sites(self, query: str) -> list["TPDBSite"]:
@@ -267,13 +259,13 @@ class TPDBClient:
         params = {"q": query}
         self.last_error = None
         try:
-            resp = await self._client.get("/sites", params=params)
+            resp = await self._get("/sites", params)
             resp.raise_for_status()
             data = resp.json()
             return [self._parse_site(item) for item in data.get("data", [])[:20]]
         except httpx.HTTPError as e:
-            self.last_error = _classify_http_error(e)
-            print(f"TPDB site search error ({self.last_error}): {e}")
+            self.last_error = error_kind(e)
+            print(f"TPDB site search error ({self.last_error}): {describe(e)}")
             return []
 
     async def get_site(self, site_id: str) -> Optional[TPDBSite]:
@@ -288,13 +280,13 @@ class TPDBClient:
         """
         self.last_error = None
         try:
-            resp = await self._client.get(f"/sites/{site_id}")
+            resp = await self._get(f"/sites/{site_id}")
             resp.raise_for_status()
             data = resp.json()
             return self._parse_site(data.get("data", {}))
         except httpx.HTTPError as e:
-            self.last_error = _classify_http_error(e)
-            print(f"TPDB get site error ({self.last_error}): {e}")
+            self.last_error = error_kind(e)
+            print(f"TPDB get site error ({self.last_error}): {describe(e)}")
             return None
     
     def _parse_scene(self, data: dict) -> TPDBScene:

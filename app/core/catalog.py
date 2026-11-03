@@ -35,7 +35,41 @@ from pathlib import Path
 from typing import Optional
 
 
-_SCHEMA_VERSION = 1
+_SCHEMA_VERSION = 2
+
+# Which version of a file a row describes (F12). A path and a size can survive a
+# replacement; these together can't, short of deliberate forgery. Derived data
+# (duration, pHash) is reused only while all of them still match the file.
+_GENERATION_FIELDS = ("size", "modified_ns", "inode", "device")
+
+# Columns added in schema version 2, with their declarations.
+_ADDED_COLUMNS = (
+    ("device", "INTEGER"),
+    ("inode", "INTEGER"),
+    ("modified_ns", "INTEGER"),
+    # How the pHash was made and written down. NULL on older rows: such a value is
+    # kept as history but never compared, because its encoding can't be known.
+    ("phash_algorithm", "TEXT"),
+    # 1 once the content changed under a match or confirmation. The decision is
+    # kept, but no longer trusted for this content.
+    ("content_changed", "INTEGER NOT NULL DEFAULT 0"),
+    # Modification time the app itself last gave the file (an embed), so a scan
+    # taken before that write still counts as this file.
+    ("app_written_ns", "INTEGER"),
+)
+
+# pHash kinds and the base their text is written in.
+PHASH_SPRITE_HEX = "sprite-hex"
+PHASH_FRAME_DECIMAL = "frame-decimal"
+_HEX_BASE = 16
+_DECIMAL_BASE = 10
+_PHASH_BASES = {PHASH_SPRITE_HEX: _HEX_BASE, PHASH_FRAME_DECIMAL: _DECIMAL_BASE}
+
+
+def file_generation(status: os.stat_result) -> dict:
+    """The fields that tell one version of a file from another."""
+    return {"size": status.st_size, "modified_ns": status.st_mtime_ns,
+            "inode": status.st_ino, "device": status.st_dev}
 
 # Columns observed purely from scanning a file on disk (no match involved). These
 # are refreshed on every scan; the match columns below are preserved across scans.
@@ -52,11 +86,19 @@ _SCAN_COLUMNS = (
 #   _PHASH_HAMMING_MAX   : max bit difference (of 64) still counted as "similar".
 #                          8 tolerates re-encode/resize noise without merging
 #                          unrelated scenes.
-#   _PHASH_GROUP_MAX_ROWS: safety cap — the near-dup pass is O(n²) pairwise, so
-#                          above this many pHash rows we skip it (return only the
-#                          exact-oshash groups) rather than risk a long UI stall.
+#   _PHASH_BITS          : width of every supported pHash.
+#   _PHASH_SLICE_BOUNDS  : the hash cut into _PHASH_HAMMING_MAX + 1 slices. Two
+#                          hashes at most _PHASH_HAMMING_MAX bits apart are equal
+#                          in at least one slice, so only hashes sharing a slice
+#                          need comparing — the same answer as comparing all pairs.
+#   _PHASH_COMPARISON_BUDGET: comparisons allowed per algorithm. Many hashes that
+#                          are nearly alike fill the same slices; past this the
+#                          search stops and reports itself incomplete.
 _PHASH_HAMMING_MAX = 8
-_PHASH_GROUP_MAX_ROWS = 20000
+_PHASH_BITS = 64
+_PHASH_SLICES = _PHASH_HAMMING_MAX + 1
+_PHASH_SLICE_BOUNDS = [_PHASH_BITS * index // _PHASH_SLICES for index in range(_PHASH_SLICES + 1)]
+_PHASH_COMPARISON_BUDGET = 20_000_000
 
 # F3 embed-log retention. Every other persistent store in AMM is bounded
 # (AMM_HISTORY_MAX, AMM_MATCH_CACHE_MAX); an append-only audit table must be too,
@@ -133,6 +175,10 @@ class Catalog:
             )
             """
         )
+        existing = {row["name"] for row in c.execute("PRAGMA table_info(files)")}
+        for name, declaration in _ADDED_COLUMNS:
+            if name not in existing:
+                c.execute(f"ALTER TABLE files ADD COLUMN {name} {declaration}")
         c.execute("CREATE INDEX IF NOT EXISTS idx_files_oshash ON files(oshash)")
         # F3 — per-file embed audit trail. Additive table (CREATE IF NOT EXISTS),
         # so an existing catalog.db upgrades in place with no migration step and
@@ -177,7 +223,11 @@ class Catalog:
                 e.get("path"),
                 e.get("oshash"),
                 e.get("phash"),
+                e.get("phash_algorithm") if e.get("phash") else None,
                 e.get("size"),
+                e.get("modified_ns"),
+                e.get("inode"),
+                e.get("device"),
                 e.get("duration_seconds"),
                 e.get("normalized_name"),
                 e.get("release_date"),
@@ -193,25 +243,49 @@ class Catalog:
                 self._conn.executemany(
                     """
                     INSERT INTO files
-                        (path, oshash, phash, size, duration, normalized_filename,
+                        (path, oshash, phash, phash_algorithm, size, modified_ns,
+                         inode, device, duration, normalized_filename,
                          extracted_date, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(path) DO UPDATE SET
+                        -- A pHash describes one version of the file. A scan that
+                        -- didn't compute one (AMM_SCAN_PHASH off) keeps the stored
+                        -- value only while the file is that same version; a row
+                        -- from before versions were recorded keeps it as history
+                        -- if nothing visibly changed, never as a usable hash.
+                        phash=CASE
+                            WHEN excluded.phash IS NOT NULL THEN excluded.phash
+                            WHEN files.oshash IS NOT excluded.oshash
+                                 OR files.size IS NOT excluded.size THEN NULL
+                            WHEN files.modified_ns IS NULL THEN files.phash
+                            WHEN files.modified_ns IS excluded.modified_ns
+                                 AND files.inode IS excluded.inode
+                                 AND files.device IS excluded.device THEN files.phash
+                            ELSE NULL
+                        END,
+                        phash_algorithm=CASE
+                            WHEN excluded.phash IS NOT NULL THEN excluded.phash_algorithm
+                            WHEN files.oshash IS excluded.oshash
+                                 AND files.size IS excluded.size
+                                 AND files.modified_ns IS excluded.modified_ns
+                                 AND files.inode IS excluded.inode
+                                 AND files.device IS excluded.device THEN files.phash_algorithm
+                            ELSE NULL
+                        END,
+                        -- Different content under a match or confirmation: keep the
+                        -- decision as history, but stop trusting it for these bytes.
+                        content_changed=CASE
+                            WHEN files.oshash IS NOT NULL AND excluded.oshash IS NOT NULL
+                                 AND files.oshash != excluded.oshash
+                                 AND (files.canonical_scene_id IS NOT NULL
+                                      OR files.user_confirmed = 1 OR files.organized = 1)
+                            THEN 1 ELSE files.content_changed
+                        END,
                         oshash=excluded.oshash,
-                        -- Preserve a previously computed pHash when this scan
-                        -- didn't compute one (AMM_SCAN_PHASH off): NULL must not
-                        -- wipe an existing hash. A pHash-on rescan (non-NULL)
-                        -- refreshes it, so in-place re-encodes still update.
-                        -- EXCEPT when the byte size changed: the old hash was
-                        -- computed from different bytes and is stale — keeping
-                        -- it would poison dedup grouping and match-time reuse
-                        -- (F3), where the stored size would "verify" a hash
-                        -- that no longer describes the file.
-                        phash=CASE WHEN files.size IS NOT excluded.size
-                                   THEN excluded.phash
-                                   ELSE COALESCE(excluded.phash, files.phash)
-                              END,
                         size=excluded.size,
+                        modified_ns=excluded.modified_ns,
+                        inode=excluded.inode,
+                        device=excluded.device,
                         duration=excluded.duration,
                         normalized_filename=excluded.normalized_filename,
                         extracted_date=excluded.extracted_date,
@@ -223,28 +297,40 @@ class Catalog:
         except Exception as e:
             print(f"WARNING: catalog upsert_scanned failed: {e}")
 
-    def get_phash(self, path: str, size: Optional[int] = None) -> Optional[str]:
-        """Return the stored pHash for ``path``, or None.
-
-        When ``size`` is given, the hash is returned only if the stored byte
-        size matches — bytes changed since the scan means the hash is stale
-        and must not be reused (F3 match-time reuse).
-        """
+    def get_phash(self, path: str, generation: dict, algorithm: str) -> Optional[str]:
+        """The stored pHash for ``path``, only if it was made by ``algorithm`` from
+        this exact version of the file (F3 match-time reuse, F12)."""
         if not self._conn or not path:
             return None
         try:
             with self._lock:
                 row = self._conn.execute(
-                    "SELECT phash, size FROM files WHERE path=?", (path,)
+                    "SELECT phash, phash_algorithm, size, modified_ns, inode, device "
+                    "FROM files WHERE path=?", (path,)
                 ).fetchone()
         except Exception as e:
             print(f"WARNING: catalog get_phash failed: {e}")
             return None
-        if not row or not row["phash"]:
+        if not row or not row["phash"] or row["phash_algorithm"] != algorithm:
             return None
-        if size is not None and row["size"] != size:
+        if any(row[field] != generation[field] for field in _GENERATION_FIELDS):
             return None
         return row["phash"]
+
+    def app_wrote(self, path: str, generation: dict) -> bool:
+        """Whether this version of the file is one the app itself wrote."""
+        if not self._conn or not path:
+            return False
+        try:
+            with self._lock:
+                row = self._conn.execute(
+                    "SELECT app_written_ns, size FROM files WHERE path=?", (path,)
+                ).fetchone()
+        except Exception as e:
+            print(f"WARNING: catalog app_wrote failed: {e}")
+            return False
+        return bool(row and row["app_written_ns"] == generation["modified_ns"]
+                    and row["size"] == generation["size"])
 
     def get_states(self, paths: list[str]) -> dict[str, dict]:
         """Return per-path match state for the given paths (only those present).
@@ -263,7 +349,7 @@ class Catalog:
                     chunk = paths[i : i + 500]
                     q = ",".join("?" for _ in chunk)
                     cur = self._conn.execute(
-                        f"""SELECT path, organized, user_confirmed,
+                        f"""SELECT path, organized, user_confirmed, content_changed,
                                    canonical_scene_id, source_system, confidence_score
                             FROM files WHERE path IN ({q})""",
                         chunk,
@@ -272,6 +358,7 @@ class Catalog:
                         out[r["path"]] = {
                             "organized": bool(r["organized"]),
                             "user_confirmed": bool(r["user_confirmed"]),
+                            "content_changed": bool(r["content_changed"]),
                             "canonical_scene_id": r["canonical_scene_id"],
                             "source_system": r["source_system"],
                             "confidence_score": r["confidence_score"],
@@ -280,22 +367,22 @@ class Catalog:
             print(f"WARNING: catalog get_states failed: {e}")
         return out
 
-    def get_durations(self, paths: list[str]) -> dict[str, tuple]:
-        """Return ``{path: (size, duration)}`` for paths whose duration is known.
+    def get_durations(self, paths: list[str]) -> dict[str, dict]:
+        """Return ``{path: {duration, oshash, size, modified_ns, inode, device}}``
+        for paths whose duration is known.
 
         Lets a rescan skip the per-file ffprobe when the file's byte size is
         unchanged — the probe is the single most expensive step in a scan
         (~40 ms/file, up to its 8 s timeout on a sleeping mount) and it re-asks
         a question this table already answered.
 
-        Size is the staleness check, matching the convention ``upsert_scanned``
-        already uses to invalidate a stored phash: same bytes ⇒ same duration.
-        Rows with a NULL duration are omitted, so a library scanned with
-        AMM_SCAN_PROBE_DURATION=0 simply yields no hits.
+        The caller reuses a duration only for the same version of the file (F12):
+        a replacement can keep the size. Rows with a NULL duration are omitted, so
+        a library scanned with AMM_SCAN_PROBE_DURATION=0 simply yields no hits.
         """
         if not self._conn or not paths:
             return {}
-        out: dict[str, tuple] = {}
+        out: dict[str, dict] = {}
         try:
             with self._lock:
                 # Chunk to stay well under SQLite's variable limit (999).
@@ -303,12 +390,12 @@ class Catalog:
                     chunk = paths[i : i + 500]
                     q = ",".join("?" for _ in chunk)
                     cur = self._conn.execute(
-                        f"""SELECT path, size, duration FROM files
-                            WHERE path IN ({q}) AND duration IS NOT NULL""",
+                        f"""SELECT path, duration, oshash, size, modified_ns, inode, device
+                            FROM files WHERE path IN ({q}) AND duration IS NOT NULL""",
                         chunk,
                     )
                     for r in cur.fetchall():
-                        out[r["path"]] = (r["size"], r["duration"])
+                        out[r["path"]] = {key: r[key] for key in r.keys() if key != "path"}
         except Exception as e:
             print(f"WARNING: catalog get_durations failed: {e}")
         return out
@@ -326,9 +413,9 @@ class Catalog:
     ) -> None:
         """Mark ``path`` as organised by AMM and attach its canonical match.
 
-        Never downgrades an existing ``user_confirmed`` flag, and only overwrites
-        match fields with non-NULL values (COALESCE), so a later, sparser update
-        can't wipe richer data.
+        Keeps an existing ``user_confirmed`` flag for the same scene, drops it for a
+        different one, and only overwrites match fields with non-NULL values
+        (COALESCE), so a later, sparser update can't wipe richer data.
         """
         if not self._conn or not path:
             return
@@ -347,8 +434,19 @@ class Catalog:
                         source_system=COALESCE(excluded.source_system, files.source_system),
                         canonical_scene_id=COALESCE(excluded.canonical_scene_id, files.canonical_scene_id),
                         confidence_score=COALESCE(excluded.confidence_score, files.confidence_score),
-                        user_confirmed=MAX(files.user_confirmed, excluded.user_confirmed),
+                        -- A confirmation belongs to one scene (F13): a different
+                        -- scene arriving without one is not confirmed.
+                        user_confirmed=CASE
+                            WHEN excluded.user_confirmed = 1 THEN 1
+                            WHEN excluded.canonical_scene_id IS NOT NULL
+                                 AND (files.canonical_scene_id IS NOT excluded.canonical_scene_id
+                                      OR files.source_system IS NOT COALESCE(excluded.source_system,
+                                                                             files.source_system))
+                            THEN 0
+                            ELSE files.user_confirmed
+                        END,
                         organized=1,
+                        content_changed=0,
                         matched_at=excluded.matched_at,
                         updated_at=excluded.updated_at
                     """,
@@ -389,7 +487,7 @@ class Catalog:
             print(f"WARNING: catalog set_organized failed: {e}")
 
     def update_fingerprint(self, path: str, oshash: Optional[str],
-                           size: Optional[int] = None) -> None:
+                           generation: Optional[dict] = None) -> None:
         """Refresh ONLY the content-fingerprint columns for an existing row.
 
         Used after a metadata embed rewrites a file's bytes (F6): oshash and
@@ -398,15 +496,23 @@ class Catalog:
         those with NULLs when absent) this can never degrade the row. The pHash
         is untouched: tags don't alter decoded video. No-op when the path has
         no row yet — the next scan creates it with correct values anyway.
+
+        The new version is recorded as the app's own, so a scan taken before the
+        write still identifies this file, and the next scan reuses its values.
         """
         if not self._conn or not path or not oshash:
             return
+        generation = generation or {}
         try:
             with self._lock:
                 self._conn.execute(
-                    "UPDATE files SET oshash=?, size=COALESCE(?, size), updated_at=? "
+                    "UPDATE files SET oshash=?, size=COALESCE(?, size), "
+                    "modified_ns=COALESCE(?, modified_ns), inode=COALESCE(?, inode), "
+                    "device=COALESCE(?, device), app_written_ns=?, updated_at=? "
                     "WHERE path=?",
-                    (oshash, size, time.time(), path),
+                    (oshash, generation.get("size"), generation.get("modified_ns"),
+                     generation.get("inode"), generation.get("device"),
+                     generation.get("modified_ns"), time.time(), path),
                 )
                 self._conn.commit()
         except Exception as e:
@@ -422,6 +528,25 @@ class Catalog:
                 self._conn.commit()
         except Exception as e:
             print(f"WARNING: catalog forget failed: {e}")
+
+    def move_path(self, from_path: str, to_path: str) -> None:
+        """Carry a row to a new path after a revert, no longer marked organised.
+
+        Fingerprint and match data stay: the bytes moved, they did not change.
+        A scan refreshes everything else.
+        """
+        if not self._conn or not from_path or not to_path:
+            return
+        try:
+            with self._lock:
+                self._conn.execute("DELETE FROM files WHERE path=?", (to_path,))
+                self._conn.execute(
+                    "UPDATE files SET path=?, organized=0 WHERE path=?",
+                    (to_path, from_path),
+                )
+                self._conn.commit()
+        except Exception as e:
+            print(f"WARNING: catalog move_path failed: {e}")
 
     # ── embed audit trail (F3) ──────────────────────────────────────────────
     def log_embed(self, path: str, mode: Optional[str], status: Optional[str],
@@ -546,25 +671,28 @@ class Catalog:
             print(f"WARNING: catalog stats failed: {e}")
             return {"total": 0, "organized": 0, "confirmed": 0, "duplicates": 0}
 
-    def find_duplicates(self) -> list[dict]:
-        """Return duplicate groups. Each group is
+    def find_duplicates(self) -> dict:
+        """Return ``{"groups": [...], "complete": bool}``. ``complete`` is false
+        when a group may be missing: the catalog could not be read, or the
+        near-duplicate search ran out of budget. Each group is
         ``{kind, count, paths, sizes[, oshash]}`` (``sizes`` are per-file byte
         sizes, positionally parallel to ``paths``, for the UI) where ``kind`` is:
 
-          • ``"oshash"`` — byte-identical copies (same content fingerprint).
+          • ``"oshash"`` — UNVERIFIED candidates: same size and same first/last
+            64 KiB. Differing middles collide, so resolve_duplicates must prove
+            equality over the whole file before changing anything.
           • ``"phash"``  — near-duplicates (same scene, different encode/resize):
             pHashes within :data:`_PHASH_HAMMING_MAX` bits that span ≥2 distinct
             oshashes. Only produced when pHashes exist (opt-in AMM_SCAN_PHASH).
 
-        The near-dup pass is O(n²) over pHash rows, so it is skipped above
-        :data:`_PHASH_GROUP_MAX_ROWS` (exact groups are still returned).
+        Slow work — reading every file's inode and the pHash search — runs after
+        the catalog is released, so scans and saves are not held up by it.
         """
         if not self._conn:
-            return []
-        groups: list[dict] = []
+            return {"groups": [], "complete": True}
         try:
             with self._lock:
-                # 1) Exact content dups — identical bytes (grouped in SQL).
+                # 1) Candidate content dups — same sampled hash (grouped in SQL).
                 #    paths and sizes are concatenated in the same row-visitation
                 #    order, so they line up positionally after the split.
                 cur = self._conn.execute(
@@ -577,78 +705,85 @@ class Catalog:
                        GROUP BY oshash HAVING COUNT(*) > 1
                        ORDER BY n DESC"""
                 )
-                for r in cur.fetchall():
-                    paths = (r["paths"] or "").split("\n")
-                    # Hardlink-resolved groups (F16): copies replaced with links
-                    # to the kept file all share one inode — no space to reclaim,
-                    # so the group is no longer a duplicate. Filtering here (not
-                    # at resolve time) makes the fix survive rescans, which
-                    # re-upsert the rows without knowing about inodes. stat
-                    # errors count as distinct so a flaky mount can't hide dups.
-                    inodes = set()
-                    distinct = 0
-                    for p in paths:
-                        try:
-                            st = os.stat(p)
-                            key = (st.st_dev, st.st_ino)
-                        except OSError:
-                            key = ("?", p)
-                        if key not in inodes:
-                            inodes.add(key)
-                            distinct += 1
-                    if distinct < 2:
-                        continue
-                    groups.append({
-                        "kind": "oshash",
-                        "oshash": r["oshash"],
-                        "count": r["n"],
-                        "paths": paths,
-                        "sizes": _split_sizes(r["sizes"]),
-                    })
-
-                # 2) Fetch pHash rows for the near-dup pass (done outside the lock).
+                oshash_rows = cur.fetchall()
                 phash_rows = self._conn.execute(
-                    """SELECT path, oshash, phash, size FROM files
-                       WHERE phash IS NOT NULL AND phash != ''"""
+                    """SELECT path, oshash, phash, phash_algorithm, size FROM files
+                       WHERE phash IS NOT NULL AND phash != ''
+                         AND phash_algorithm IS NOT NULL"""
                 ).fetchall()
         except Exception as e:
             print(f"WARNING: catalog find_duplicates failed: {e}")
-            return groups
+            return {"groups": [], "complete": False}
 
-        groups.extend(self._phash_groups(phash_rows))
-        return groups
+        groups: list[dict] = []
+        for r in oshash_rows:
+            paths = (r["paths"] or "").split("\n")
+            # Hardlink-resolved groups (F16): copies replaced with links
+            # to the kept file all share one inode — no space to reclaim,
+            # so the group is no longer a duplicate. Filtering here (not
+            # at resolve time) makes the fix survive rescans, which
+            # re-upsert the rows without knowing about inodes. stat
+            # errors count as distinct so a flaky mount can't hide dups.
+            inodes = set()
+            distinct = 0
+            for p in paths:
+                try:
+                    st = os.stat(p)
+                    key = (st.st_dev, st.st_ino)
+                except OSError:
+                    key = ("?", p)
+                if key not in inodes:
+                    inodes.add(key)
+                    distinct += 1
+            if distinct < 2:
+                continue
+            groups.append({
+                "kind": "oshash",
+                "oshash": r["oshash"],
+                "count": r["n"],
+                "paths": paths,
+                "sizes": _split_sizes(r["sizes"]),
+            })
+
+        near_groups, complete = self._phash_groups(phash_rows)
+        return {"groups": groups + near_groups, "complete": complete}
 
     @staticmethod
-    def _phash_groups(rows) -> list[dict]:
+    def _phash_groups(rows) -> tuple[list[dict], bool]:
         """Cluster pHash rows into near-duplicate groups (union-find, Hamming ≤ cap).
 
         Pure/self-contained (no DB, no lock) so it is easy to unit-test. Clusters
         confined to a single oshash are dropped — those are exact copies already
         reported by the oshash pass; a kept cluster spans ≥2 oshashes, i.e. a real
-        re-encode. Returns ``[{kind:"phash", count, paths}]``.
+        re-encode. Returns ``([{kind:"phash", count, paths, sizes}], complete)``.
         """
-        if len(rows) < 2 or len(rows) > _PHASH_GROUP_MAX_ROWS:
-            return []
+        by_algorithm: dict[str, list] = {}
+        for r in rows:
+            if r["phash_algorithm"] in _PHASH_BASES:
+                by_algorithm.setdefault(r["phash_algorithm"], []).append(r)
+        # Different algorithms measure different things: only like is compared.
+        groups: list[dict] = []
+        complete = True
+        for algorithm, members in by_algorithm.items():
+            found, searched_all = Catalog._phash_groups_of(members, _PHASH_BASES[algorithm])
+            groups.extend(found)
+            complete = complete and searched_all
+        return groups, complete
 
-        # Parse the stored pHash strings to ints once (skip unparseable).
-        # Legacy frame hashes are decimal; stash-compatible sprite hashes (F14)
-        # are lowercase hex. Try decimal first, hex second — a sprite hash with
-        # no a-f digits (≈0.05% of values) mis-parses as decimal, which at worst
-        # weakens one near-dup comparison; cross-algorithm comparisons are
-        # meaningless anyway and rescans refresh old values per file.
-        # Each item: (path, oshash, phash_int, size).
+    @staticmethod
+    def _phash_groups_of(rows, base: int) -> tuple[list[dict], bool]:
+        """Near-duplicate groups among pHashes of one algorithm, written in ``base``."""
+        # Each item: (path, oshash, phash_int, size). The base comes from the
+        # recorded algorithm, never from which characters the value happens to use.
         items: list[tuple[str, object, int, int]] = []
         for r in rows:
             try:
-                ph = str(r["phash"])
-                try:
-                    ph_int = int(ph)
-                except ValueError:
-                    ph_int = int(ph, 16)
-                items.append((r["path"], r["oshash"], ph_int,
-                              int(r["size"] or 0)))
+                value = int(str(r["phash"]), base)
+                size = int(r["size"] or 0)
             except (ValueError, TypeError):
                 continue
+            if 0 <= value < 1 << _PHASH_BITS:
+                items.append((r["path"], r["oshash"], value, size))
 
         n = len(items)
         parent = list(range(n))
@@ -664,12 +799,35 @@ class Catalog:
             if ra != rb:
                 parent[rb] = ra
 
+        # Equal hashes join outright; the search below then runs on distinct values.
+        first_with_value: dict[int, int] = {}
         for i in range(n):
-            hi = items[i][2]
-            for j in range(i + 1, n):
-                # Hamming distance via popcount of XOR (bin().count is 3.9-safe).
-                if bin(hi ^ items[j][2]).count("1") <= _PHASH_HAMMING_MAX:
-                    _union(i, j)
+            _union(first_with_value.setdefault(items[i][2], i), i)
+        values = list(first_with_value)
+
+        sharing_a_slice: dict[tuple[int, int], list[int]] = {}
+        for position, value in enumerate(values):
+            for slice_index in range(_PHASH_SLICES):
+                low, high = _PHASH_SLICE_BOUNDS[slice_index], _PHASH_SLICE_BOUNDS[slice_index + 1]
+                key = (slice_index, (value >> low) & ((1 << (high - low)) - 1))
+                sharing_a_slice.setdefault(key, []).append(position)
+
+        # ponytail: 9 exact slices finish ~20k random hashes in seconds but stop
+        # incomplete near 100k; probing each slice one bit either way (5 slices)
+        # or a background job with progress is the upgrade if libraries get there.
+        complete = True
+        comparisons = 0
+        for positions in sharing_a_slice.values():
+            pairs = len(positions) * (len(positions) - 1) // 2
+            if comparisons + pairs > _PHASH_COMPARISON_BUDGET:
+                complete = False
+                continue
+            comparisons += pairs
+            for offset, first in enumerate(positions):
+                for second in positions[offset + 1:]:
+                    # Hamming distance via popcount of XOR (bin().count is 3.9-safe).
+                    if bin(values[first] ^ values[second]).count("1") <= _PHASH_HAMMING_MAX:
+                        _union(first_with_value[values[first]], first_with_value[values[second]])
 
         clusters: dict[int, list[int]] = {}
         for i in range(n):
@@ -690,7 +848,7 @@ class Catalog:
                 "paths": [items[m][0] for m in members],
                 "sizes": [items[m][3] for m in members],
             })
-        return out
+        return out, complete
 
     def close(self) -> None:
         if self._conn:

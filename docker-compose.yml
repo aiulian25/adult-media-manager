@@ -3,11 +3,24 @@ services:
     image: aiulian25/adult-media-manager:latest
     container_name: adult-media-manager
     ports:
-      - "${AMM_PORT:-8887}:${AMM_PORT:-8887}"
+      # This machine only by default: the API can move files in your media folders.
+      # To reach it from other devices, set AMM_BIND=0.0.0.0 and AMM_API_TOKEN below.
+      - "${AMM_BIND:-127.0.0.1}:${AMM_PORT:-8887}:${AMM_PORT:-8887}"
     environment:
       - PUID=${PUID:-1000}
       - PGID=${PGID:-1000}
       - UMASK=${UMASK:-002}
+      # Media ownership is left alone. Set to 1 to give each mounted media folder itself
+      # (never the files inside it) to PUID:PGID at startup.
+      - AMM_FIX_MEDIA_OWNERSHIP=${AMM_FIX_MEDIA_OWNERSHIP:-0}
+      # Access token. Set a long random value (e.g. `openssl rand -hex 32`) whenever
+      # the port is reachable from other devices. Empty = no authentication.
+      - AMM_API_TOKEN=${AMM_API_TOKEN:-}
+      # Comma-separated domain names this app is served under, needed behind a reverse
+      # proxy when AMM_API_TOKEN is empty. Addresses and local names always work.
+      - AMM_ALLOWED_HOSTS=${AMM_ALLOWED_HOSTS:-}
+      # Local host names posters may be fetched from. Empty = public addresses only.
+      - AMM_ARTWORK_ALLOWED_HOSTS=${AMM_ARTWORK_ALLOWED_HOSTS:-}
       # API keys — optional here; add them via the ⚙ Settings page in the UI instead.
       # Keys set here always take priority over the Settings page.
       - TPDB_API_KEY=${TPDB_API_KEY:-}
@@ -34,15 +47,15 @@ services:
       #
       # ── Performance tuning (optional, for well-resourced hosts) ────────────
       # Remux is I/O-bound (-codec copy, no transcoding) — tune to your STORAGE,
-      # not your CPU cores. Three knobs, all also honored by deb/rpm/AppImage:
+      # not your CPU cores. Three knobs, set in .env and passed on below; the
+      # desktop app reads the same names from the environment it starts in:
       #
       # 1) Parallel embeds (default 3, clamped 1–8). Raise only if your NAS/disk
       #    bandwidth isn't already saturated at 3 — more parallelism on a
       #    saturated link just makes every file slower. Also available in the UI
       #    (⚙ Settings → "Files embedded at the same time"); setting it HERE wins
       #    and renders that control read-only, so the container stays the source
-      #    of truth for an operator-managed deployment:
-      # - AMM_EMBED_CONCURRENCY=${AMM_EMBED_CONCURRENCY:-3}
+      #    of truth for an operator-managed deployment. Set AMM_EMBED_CONCURRENCY.
       #
       # 1b) Parallel SCAN workers (default 8, clamped 1–16). Different knob from
       #    the one above: scanning reads file headers (ffprobe/oshash), it does
@@ -50,17 +63,30 @@ services:
       #    Measured on 200 files: 1 → 8.1 s, 2 → 4.2 s, 8 → 1.9 s. Lower it to
       #    2–4 on an HDD-backed SMB share that slows under parallel access.
       #    A rescan reuses durations already in the catalog, so unchanged files
-      #    cost no ffprobe at all (200 files: ~0.5 s).
-      # - AMM_SCAN_WORKERS=${AMM_SCAN_WORKERS:-8}
+      #    cost no ffprobe at all (200 files: ~0.5 s). Set AMM_SCAN_WORKERS.
       #
       # 2) RAM-disk staging: remux writes go to memory instead of disk; only the
       #    final verified copy-back touches the NAS. On a 62 GB host a 24 GB
-      #    tmpfs comfortably covers 4× ~5 GB files in flight. Uncomment BOTH the
-      #    env line and the tmpfs block below. Size it ≥ (largest file ×
+      #    tmpfs comfortably covers 4× ~5 GB files in flight. Set
+      #    AMM_EMBED_STAGING=/embed-ram in .env AND uncomment the tmpfs block
+      #    below. Size it ≥ (largest file ×
       #    concurrency) + headroom — undersize it and embeds queue for a free
       #    slot instead of failing, and a file too big for staging at ALL says
-      #    so with the numbers. Originals stay untouched either way.
-      # - AMM_EMBED_STAGING=/embed-ram
+      #    so with the numbers. Originals stay untouched either way. AMM works in
+      #    its own amm-staging/ folder inside this path and never removes anything
+      #    else there, so sharing the directory is safe.
+      #
+      # ── Every other supported setting, passed on from .env ─────────────────
+      # Unset means the app's own default (see README). The full list lives in
+      # app/backend-options.json; a test keeps this block in step with it.
+      - AMM_FETCH_POSTERS=${AMM_FETCH_POSTERS:-}
+      - AMM_SCAN_PROBE_DURATION=${AMM_SCAN_PROBE_DURATION:-}
+      - AMM_SCAN_WORKERS=${AMM_SCAN_WORKERS:-}
+      - AMM_SCAN_PHASH=${AMM_SCAN_PHASH:-}
+      - AMM_PHASH_ALGO=${AMM_PHASH_ALGO:-}
+      - AMM_HISTORY_MAX=${AMM_HISTORY_MAX:-}
+      - AMM_EMBED_CONCURRENCY=${AMM_EMBED_CONCURRENCY:-}
+      - AMM_EMBED_STAGING=${AMM_EMBED_STAGING:-}
     # tmpfs:
     #   - /embed-ram:size=24g,mode=1777
     volumes:

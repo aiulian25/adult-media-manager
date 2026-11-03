@@ -77,6 +77,10 @@ SCAN_NOTES.md
 # tools/ is dev-only; allow only what is explicitly whitelisted below
 tools/*
 !tools/ui-geometry-check.js
+!tools/*-check.py
+!tools/*-check.js
+!tools/build-manifest.py
+!tools/verify-release.py
 
 # Editor/agent local state — never product
 .claude/

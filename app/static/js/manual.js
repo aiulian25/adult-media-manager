@@ -1,3 +1,33 @@
+const COMPANION_WARNING_TOAST_MS = 8000;
+const MANUAL_SAVE_TIMEOUT_MS = 60 * 1000;
+const MANUAL_TOAST_MS = 5000;
+
+// ── One editor, many requests ──────────────────────────────────────────────
+// The modal is reused for every file, but a fetch, thumbnail run or save can
+// outlive the file it was started for. Each open or close starts a new
+// generation; work started under an older one leaves the editor alone. A save
+// carries its own file, scene and form, so its answer only ever touches that file.
+let _manualEditGeneration = 0;
+let _manualDraftScene = null;               // everything known about the scene being edited
+const _manualSaveChains = new Map();        // file key -> the save still running for it
+const _manualFileKeys = new Map();          // path a save renamed to -> the file's key
+const _manualMovedPaths = new Map();        // path -> where a save renamed it
+const _manualFailedDrafts = new Map();      // path -> scene from a save that failed
+const _manualSaveAttempts = new Map();      // path -> {form, operationId} for retries
+
+// ── Sources and changes (R05) ───────────────────────────────────────────────
+// What each provider says about the editable fields, which source each field
+// keeps and whether it is locked. Choices are the file's own, saved with it and
+// applied by the server to every later match; this drawer only edits them.
+const MERGE_FIELDS = ['title', 'release_date', 'site', 'performers', 'tags', 'description'];
+const MERGE_PROVIDERS = ['tpdb', 'stashdb'];
+const MERGE_TYPED = 'manual';
+const MERGE_FOLLOW = '';      // no choice: the field takes whatever the next match says
+let _manualSources = {};     // provider -> its scene, for the file being edited
+let _manualChoices = null;   // field -> {source, locked}; null until the saved ones are known
+let _manualHistory = {};     // field -> [{value, source, at}]
+let _manualChoicesFailed = false;
+
 // ═══ Manual date validation ═══
 // The release date is optional, but when present it must be a real calendar
 // date within a sane range (no typos like year 0205, no future releases). The
@@ -54,48 +84,65 @@ let manualSceneSource = null;
 let manualPosterUrl = null;
 let manualFanartUrl = null;
 let manualSceneUrl = null;
-function openManualEditModal(fileData) {
-    currentManualFile = fileData;
-    manualPerformers = [];
-    manualTags = [];
+function closeManualEditor() {
+    _manualEditGeneration++;
+    manualEditModal.classList.add('hidden');
+}
+
+/**
+ * Open the editor for one file. `scene` is the match the user chose, so editing
+ * starts from everything that match knows rather than from the bare scan record.
+ */
+function openManualEditModal(fileData, scene = null) {
+    _manualEditGeneration++;
+    currentManualFile = { ...fileData };
+    const failedDraft = _manualFailedDrafts.get(fileData.path);
+    const startingScene = failedDraft || scene;
+    _manualDraftScene = startingScene ? JSON.parse(JSON.stringify(startingScene)) : null;
+    const draft = _manualDraftScene || {};
     generatedThumbnails = [];
     selectedThumbnailIndex = null;
-    manualSceneId = null;        // provider identity never leaks between files (F7)
-    manualSceneSource = null;
-    manualPosterUrl = null;      // art never leaks between files either
-    manualFanartUrl = null;
-    manualSceneUrl = null;
-    
+    // Provider identity and art never leak between files (F7); they come from
+    // this file's own scene or a Fetch made for it.
+    manualSceneId = draft.id && draft.id !== 'manual' ? draft.id : null;
+    manualSceneSource = draft.source || null;
+    manualPosterUrl = draft.poster_url || null;
+    manualFanartUrl = draft.fanart_url || null;
+    manualSceneUrl = draft.url || null;
+    _manualSources = MERGE_PROVIDERS.includes(draft.source) && !draft.manual_entry ? { [draft.source]: draft } : {};
+    _manualChoices = null;
+    _manualHistory = {};
+    _manualChoicesFailed = false;
+    _loadManualChoices(fileData.oshash, _manualEditGeneration);
+
     // Populate form
     document.getElementById('manual-edit-filename').textContent = fileData.filename;
-    document.getElementById('manual-title').value = fileData.scene_title || fileData.clean_name || '';
-    document.getElementById('manual-site').value = fileData.site || '';
+    document.getElementById('manual-title').value =
+        draft.title || fileData.scene_title || fileData.clean_name || '';
+    document.getElementById('manual-site').value = draft.site || fileData.site || '';
     const manualDate = document.getElementById('manual-date');
-    manualDate.value = fileData.release_date || '';
+    manualDate.value = draft.release_date || fileData.release_date || '';
     manualDate.max = new Date().toISOString().slice(0, 10);   // no future releases
     _refreshManualDateError();                                // validate any pre-filled value
-    document.getElementById('manual-quality').value = fileData.quality || '';
+    document.getElementById('manual-quality').value = draft.quality || fileData.quality || '';
     const descEl = document.getElementById('manual-description');
-    if (descEl) descEl.value = '';
-    
-    // Clear lists
-    document.getElementById('manual-performers-list').innerHTML = '';
-    document.getElementById('manual-tags-list').innerHTML = '';
+    if (descEl) descEl.value = draft.description || '';
+
+    manualPerformers = [...(draft.performers || fileData.performers || [])];
+    manualTags = [...(draft.tags || [])];
+    renderChips('performers', manualPerformers);
+    renderChips('tags', manualTags);
     document.getElementById('manual-performer-input').value = '';
     document.getElementById('manual-tag-input').value = '';
-    
-    // Pre-populate performers if available
-    if (fileData.performers && fileData.performers.length > 0) {
-        fileData.performers.forEach(p => {
-            manualPerformers.push(p);
-            addChipToList('performers', p);
-        });
-    }
-    
-    // Reset the StashDB / ThePornDB URL fields + status for this file
-    ['manual-stashdb-url', 'manual-tpdb-url'].forEach(id => {
-        const el = document.getElementById(id);
-        if (el) el.value = '';
+
+    // Reset the StashDB / ThePornDB URL fields, buttons and status for this file:
+    // a fetch still running for the previous file must not leave them busy.
+    [['manual-stashdb-url', 'manual-stashdb-fetch', 'manual.stashdb_fetch'],
+     ['manual-tpdb-url', 'manual-tpdb-fetch', 'manual.tpdb_fetch']].forEach(([inputId, btnId, labelKey]) => {
+        const input = document.getElementById(inputId);
+        if (input) input.value = '';
+        const btn = document.getElementById(btnId);
+        if (btn) { btn.disabled = false; btn.textContent = t(labelKey); }
     });
     _setSceneFetchStatus('manual-stashdb-status', '', null);
     _setSceneFetchStatus('manual-tpdb-status', '', null);
@@ -105,6 +152,36 @@ function openManualEditModal(fileData) {
     document.getElementById('manual-thumbnails-grid').innerHTML = '';
 
     manualEditModal.classList.remove('hidden');
+    if (failedDraft) showToast(t('manual.draft_restored_title'), t('manual.draft_restored'), 'info', MANUAL_TOAST_MS);
+}
+
+/**
+ * The scene as the form now describes it: every field the draft carried, with the
+ * ones the form edits replaced. Performer genders follow their performer.
+ */
+function _manualFormScene() {
+    const draft = _manualDraftScene || {};
+    const scene = {
+        ...draft,
+        title: document.getElementById('manual-title').value.trim(),
+        site: document.getElementById('manual-site').value.trim() || null,
+        performers: [...manualPerformers],
+        release_date: document.getElementById('manual-date').value || null,
+        tags: [...manualTags],
+        quality: document.getElementById('manual-quality').value || null,
+        description: document.getElementById('manual-description')?.value.trim() || null,
+        id: manualSceneId,
+        source: manualSceneSource,
+        poster_url: manualPosterUrl,
+        fanart_url: manualFanartUrl,
+        url: manualSceneUrl,
+    };
+    if (Array.isArray(draft.performer_genders)) {
+        const genders = new Map((draft.performers || []).map(
+            (name, index) => [name, draft.performer_genders[index] ?? null]));
+        scene.performer_genders = manualPerformers.map(name => genders.get(name) ?? null);
+    }
+    return scene;
 }
 
 // ─── Fetch metadata from a pasted scene URL (StashDB or ThePornDB) ───
@@ -134,6 +211,8 @@ async function _fetchSceneFromUrl(cfg) {
     const origLabel = btn ? btn.textContent : '';
     if (btn) { btn.disabled = true; btn.textContent = t(cfg.fetchingKey); }
     _setSceneFetchStatus(cfg.statusId, t(cfg.fetchingKey), null);
+    const generation = _manualEditGeneration;
+    const isCurrent = () => generation === _manualEditGeneration;
 
     try {
         const res = await fetch(cfg.endpoint, {
@@ -146,12 +225,10 @@ async function _fetchSceneFromUrl(cfg) {
             try {
                 const j = await res.json();
                 // Typed lookup failure (roadmap-2 F15): {code: auth|rate_limit|
-                // network} maps through the same keys the match rows use, so
-                // "API key rejected" reads identically on both surfaces.
+                // rejected|network} maps through the same keys the match rows use,
+                // so "API key rejected" reads identically on both surfaces.
                 if (j.detail && typeof j.detail === 'object' && j.detail.code) {
-                    const known = ['auth', 'rate_limit', 'network'];
-                    const kind = known.includes(j.detail.code) ? j.detail.code : 'internal';
-                    detail = t('match.lookup_error_' + kind);
+                    detail = lookupErrorMessage(j.detail.code);
                 } else if (j.detail) {
                     detail = j.detail;
                 }
@@ -159,17 +236,21 @@ async function _fetchSceneFromUrl(cfg) {
             throw new Error(detail);
         }
         const data = await res.json();
+        // Fetched for a file whose editor has since closed or moved on.
+        if (!isCurrent()) return;
         const scene = data.scene || {};
+        _manualDraftScene = { ...scene };
+        if (MERGE_PROVIDERS.includes(scene.source)) _manualSources[scene.source] = scene;
 
-        // Populate scalar fields
-        if (scene.title) document.getElementById('manual-title').value = scene.title;
-        if (scene.site) document.getElementById('manual-site').value = scene.site;
+        // Populate scalar fields. A field locked in "Sources and changes" keeps its value.
+        if (scene.title && !_manualLocked('title')) document.getElementById('manual-title').value = scene.title;
+        if (scene.site && !_manualLocked('site')) document.getElementById('manual-site').value = scene.site;
         const dateInput = document.getElementById('manual-date');
-        if (dateInput) { dateInput.value = scene.release_date || ''; _refreshManualDateError(); }
+        if (dateInput && !_manualLocked('release_date')) { dateInput.value = scene.release_date || ''; _refreshManualDateError(); }
         // Synopsis + provider identity (F7) — the endpoint already returns
         // them; keep them so Save writes <plot> and a real <uniqueid>.
         const descEl = document.getElementById('manual-description');
-        if (descEl) descEl.value = scene.description || '';
+        if (descEl && !_manualLocked('description')) descEl.value = scene.description || '';
         manualSceneId = scene.id || null;
         manualSceneSource = scene.source || null;
         manualPosterUrl = scene.poster_url || null;
@@ -177,17 +258,166 @@ async function _fetchSceneFromUrl(cfg) {
         manualSceneUrl = scene.url || null;
 
         // Replace performer + tag chips with the fetched values
-        manualPerformers = Array.isArray(scene.performers) ? [...scene.performers] : [];
-        manualTags = Array.isArray(scene.tags) ? [...scene.tags] : [];
+        if (!_manualLocked('performers')) manualPerformers = Array.isArray(scene.performers) ? [...scene.performers] : [];
+        if (!_manualLocked('tags')) manualTags = Array.isArray(scene.tags) ? [...scene.tags] : [];
         renderChips('performers', manualPerformers);
         renderChips('tags', manualTags);
+        _renderManualSources();
 
         _setSceneFetchStatus(cfg.statusId, t(cfg.loadedKey, { title: scene.title || '' }), 'ok');
     } catch (err) {
-        _setSceneFetchStatus(cfg.statusId, err.message || t(cfg.failedKey), 'error');
+        if (isCurrent()) _setSceneFetchStatus(cfg.statusId, err.message || t(cfg.failedKey), 'error');
     } finally {
-        if (btn) { btn.disabled = false; btn.textContent = origLabel || t(cfg.fetchKey); }
+        if (btn && isCurrent()) { btn.disabled = false; btn.textContent = origLabel || t(cfg.fetchKey); }
     }
+}
+
+// ─── Sources and changes (R05) ───
+
+function _manualLocked(field) {
+    return !!(_manualChoices && _manualChoices[field] && _manualChoices[field].locked);
+}
+
+async function _loadManualChoices(oshash, generation) {
+    if (!oshash) { _manualChoices = {}; _renderManualSources(); return; }
+    try {
+        const res = await fetch(`/api/field-choices/${encodeURIComponent(oshash)}`);
+        if (!res.ok) throw new Error(res.statusText);
+        const record = await res.json();
+        if (generation !== _manualEditGeneration) return;
+        // The server's snapshots are each provider's own values; a merged match is not.
+        Object.entries(record.snapshots || {}).forEach(([source, snap]) => {
+            if (MERGE_PROVIDERS.includes(source)) _manualSources[source] = snap;
+        });
+        _manualChoices = Object.fromEntries(Object.entries(record.choices || {})
+            .map(([field, choice]) => [field, { source: choice.source, locked: !!choice.locked }]));
+        _manualHistory = record.history || {};
+        // The form shows what the choices give, however the editor was opened:
+        // a locked field its kept value, a followed one its source's latest.
+        Object.entries(record.choices || {}).forEach(([field, choice]) => {
+            const follows = !choice.locked && _manualSources[choice.source];
+            _manualSetField(field, follows ? _manualSources[choice.source][field] : choice.value);
+        });
+    } catch (_) {
+        if (generation !== _manualEditGeneration) return;
+        _manualChoicesFailed = true;
+    }
+    _renderManualSources();
+}
+
+/** What the form holds for `field` now. */
+function _manualFieldValue(field) {
+    if (field === 'performers') return [...manualPerformers];
+    if (field === 'tags') return [...manualTags];
+    const ids = { title: 'manual-title', release_date: 'manual-date', site: 'manual-site', description: 'manual-description' };
+    return document.getElementById(ids[field]).value.trim() || null;
+}
+
+function _manualSetField(field, value) {
+    if (field === 'performers') { manualPerformers = [...(value || [])]; renderChips('performers', manualPerformers); return; }
+    if (field === 'tags') { manualTags = [...(value || [])]; renderChips('tags', manualTags); return; }
+    const ids = { title: 'manual-title', release_date: 'manual-date', site: 'manual-site', description: 'manual-description' };
+    document.getElementById(ids[field]).value = value || '';
+    if (field === 'release_date') _refreshManualDateError();
+}
+
+function _mergeText(value) {
+    return Array.isArray(value) ? (value.join(', ') || '—') : (value || '—');
+}
+
+/** Equal as values: a missing field and an empty one agree. */
+function _mergeSame(first, second) {
+    const normal = value => (Array.isArray(value) ? (value.length ? value : null) : (value || null));
+    return JSON.stringify(normal(first)) === JSON.stringify(normal(second));
+}
+
+/** The source a field's current form value would be pinned to: a provider that says exactly this, else typed. */
+function _manualPinSource(field) {
+    const current = _manualFieldValue(field);
+    return Object.keys(_manualSources).find(source => _mergeSame(_manualSources[source][field], current)) || MERGE_TYPED;
+}
+
+function _manualChoose(field, source, locked) {
+    if (!_manualChoices) return;
+    if (source === MERGE_FOLLOW) {
+        delete _manualChoices[field];
+    } else {
+        if (MERGE_PROVIDERS.includes(source)) _manualSetField(field, _manualSources[source][field]);
+        _manualChoices[field] = { source, locked };
+    }
+    _renderManualSources();
+}
+
+function _manualSourceRow(field) {
+    const row = document.createElement('div');
+    const offered = Object.keys(_manualSources);
+    const values = [...offered.map(source => _manualSources[source][field]), _manualFieldValue(field)];
+    row.className = `merge-row${values.every(value => _mergeSame(value, values[0])) ? '' : ' differs'}`;
+    const label = document.createElement('b');
+    label.textContent = t('merge.field_' + field);
+    row.appendChild(label);
+    const chosen = (_manualChoices[field] || {}).source || MERGE_FOLLOW;
+    const locked = _manualLocked(field);
+    for (const source of [MERGE_FOLLOW, ...offered, MERGE_TYPED]) {
+        const option = document.createElement('label');
+        option.className = 'merge-option';
+        const radio = document.createElement('input');
+        radio.type = 'radio';
+        radio.name = `merge-${field}`;
+        radio.value = source;
+        radio.checked = source === chosen;
+        radio.addEventListener('change', () => _manualChoose(field, source, _manualLocked(field)));
+        const text = document.createElement('span');
+        if (source === MERGE_FOLLOW) {
+            text.textContent = t('merge.follow');
+        } else {
+            const value = source === MERGE_TYPED ? _manualFieldValue(field) : _manualSources[source][field];
+            text.textContent = `${t('merge.source_' + source)}: ${_mergeText(value)}`;
+        }
+        option.append(radio, text);
+        row.appendChild(option);
+    }
+    const lock = document.createElement('label');
+    lock.className = 'merge-lock';
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.checked = locked;
+    // Locking a field nobody chose pins the value it has now.
+    box.addEventListener('change', () => _manualChoose(field, chosen === MERGE_FOLLOW ? _manualPinSource(field) : chosen, box.checked));
+    const lockText = document.createElement('span');
+    lockText.textContent = t('merge.lock');
+    lock.append(box, lockText);
+    row.appendChild(lock);
+    const last = (_manualHistory[field] || []).at(-1);
+    if (last) {
+        const note = document.createElement('small');
+        note.className = 'merge-history';
+        note.textContent = t('merge.last_change', { time: new Date(last.at * 1000).toLocaleString(),
+            value: _mergeText(last.value), source: t('merge.source_' + last.source) });
+        row.appendChild(note);
+    }
+    return row;
+}
+
+function _renderManualSources() {
+    const body = document.getElementById('manual-sources-body');
+    if (!body) return;
+    const message = _manualChoicesFailed ? t('merge.load_failed') : (_manualChoices === null ? t('merge.loading') : '');
+    if (message) {
+        const note = document.createElement('p');
+        note.className = 'set-hint';
+        note.textContent = message;
+        body.replaceChildren(note);
+        return;
+    }
+    const rows = MERGE_FIELDS.map(_manualSourceRow);
+    if (!Object.keys(_manualSources).length) {
+        const hint = document.createElement('p');
+        hint.className = 'set-hint';
+        hint.textContent = t('merge.no_sources');
+        rows.unshift(hint);
+    }
+    body.replaceChildren(...rows);
 }
 
 function fetchStashDBScene() {
@@ -423,7 +653,9 @@ function renderChips(type, items) {
 
 async function generateThumbnails() {
     if (!currentManualFile) return;
-    
+    const generation = _manualEditGeneration;
+    const isCurrent = () => generation === _manualEditGeneration;
+
     const grid = document.getElementById('manual-thumbnails-grid');
     grid.innerHTML = `<div class="thumbnail-loading">${t('thumbnail.generating')}</div>`;
     
@@ -434,21 +666,23 @@ async function generateThumbnails() {
             body: JSON.stringify({file_path: currentManualFile.path})
         });
         
-        if (!response.ok) throw new Error('Failed to extract thumbnails');
+        if (!response.ok) throw new Error(t('thumbnail.extract_failed'));
         
         const data = await response.json();
+        if (!isCurrent()) return;
         generatedThumbnails = data.thumbnails;
         
         // Render thumbnails
         grid.innerHTML = data.thumbnails.map((thumb, idx) => `
             <div class="thumbnail-option" onclick="selectThumbnail(${idx})">
-                <img src="${thumb.data}" alt="Thumbnail ${idx + 1}">
+                <img src="${thumb.data}" alt="${escapeHtml(t('thumbnail.alt', { n: idx + 1 }))}">
                 <div class="timestamp">${formatTimestamp(thumb.timestamp)}</div>
             </div>
         `).join('');
         
     } catch (error) {
-        grid.innerHTML = `<div style="color: var(--error); text-align: center;">Error: ${escapeHtml(error.message)}</div>`;
+        if (!isCurrent()) return;
+        grid.innerHTML = `<div style="color: var(--error); text-align: center;">${escapeHtml(t('thumbnail.error', { message: error.message }))}</div>`;
     }
 }
 
@@ -485,25 +719,31 @@ async function saveManualMetadata() {
         return;
     }
 
+    const file = currentManualFile;
+    const scene = _manualFormScene();
     const metadata = {
-        file_path: currentManualFile.path,
-        title: title,
-        site: document.getElementById('manual-site').value.trim() || null,
-        performers: manualPerformers,
-        release_date: document.getElementById('manual-date').value || null,
-        tags: manualTags,
-        quality: document.getElementById('manual-quality').value || null,
+        file_path: file.path,
+        title: scene.title,
+        site: scene.site,
+        performers: scene.performers,
+        release_date: scene.release_date,
+        tags: scene.tags,
+        quality: scene.quality,
         thumbnail_index: selectedThumbnailIndex,
         embed_mode: _getEmbedMode(),
         // F7: synopsis + provider identity (null for hand-typed entries —
         // the backend then keeps id="manual" and writes no <uniqueid>).
-        description: document.getElementById('manual-description')?.value.trim() || null,
-        scene_id: manualSceneId,
-        source: manualSceneSource,
-        // Art + provider page from the Fetch (null for hand-typed entries).
-        poster_url: manualPosterUrl,
-        fanart_url: manualFanartUrl,
-        url: manualSceneUrl,
+        description: scene.description,
+        scene_id: scene.id,
+        source: scene.source,
+        // Art + provider page from the scene or a Fetch (null for hand-typed entries).
+        poster_url: scene.poster_url,
+        fanart_url: scene.fanart_url,
+        url: scene.url,
+        // R05: the file's per-field choices (null when they could not be loaded,
+        // which leaves the saved ones untouched) and what each provider said.
+        field_choices: _manualChoices,
+        sources: Object.fromEntries(Object.entries(_manualSources).filter(([s]) => MERGE_PROVIDERS.includes(s))),
         // Honor the active naming template/preset on save (checkbox, default on).
         rename: document.getElementById('manual-rename-template')?.checked === true,
         template: template.value,
@@ -511,11 +751,30 @@ async function saveManualMetadata() {
         on_conflict: document.getElementById('conflict-policy')?.value || 'suffix'
     };
 
-    // Capture display name before closing modal
-    const displayName = currentManualFile.name || currentManualFile.path.split('/').pop();
+    // Close modal immediately — the save continues in the background, bound to this file.
+    closeManualEditor();
 
-    // Close modal immediately — job continues in background
-    manualEditModal.classList.add('hidden');
+    // One save per file at a time: a second one waits for the first, then follows
+    // any rename it made.
+    const key = _manualFileKeys.get(file.path) || file.path;
+    const previous = _manualSaveChains.get(key) || Promise.resolve();
+    const run = previous.then(() => _sendManualSave(file, scene, metadata, key));
+    _manualSaveChains.set(key, run);
+    await run;
+    if (_manualSaveChains.get(key) === run) _manualSaveChains.delete(key);
+}
+
+/** Where a file is now, after any renames earlier saves made. */
+function _manualCurrentPath(path) {
+    let current = path;
+    while (_manualMovedPaths.has(current)) current = _manualMovedPaths.get(current);
+    return current;
+}
+
+async function _sendManualSave(file, scene, metadata, key) {
+    const displayName = file.name || file.path.split('/').pop();
+    const path = _manualCurrentPath(file.path);
+    const body = { ...metadata, file_path: path };
     showBgJob(displayName);
 
     // The request now only writes the NFO sidecar + selects a thumbnail and
@@ -523,69 +782,85 @@ async function saveManualMetadata() {
     // background (tracked via /api/embed-status). A short timeout is enough to
     // catch a hung connection without the old multi-minute wait.
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 60 * 1000);
+    const timeoutId = setTimeout(() => controller.abort(), MANUAL_SAVE_TIMEOUT_MS);
 
     try {
+        // A timeout may have lost only the response, so saving the same form again
+        // keeps its id and the server returns the first outcome.
+        const form = JSON.stringify(body);
+        let attempt = _manualSaveAttempts.get(file.path);
+        if (!attempt || attempt.form !== form) {
+            attempt = { form, operationId: _newOperationId() };
+            _manualSaveAttempts.set(file.path, attempt);
+        }
         const response = await fetch('/api/save-manual-metadata', {
             method: 'POST',
             headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify(metadata),
+            body: JSON.stringify({ ...body, operation_id: attempt.operationId }),
             signal: controller.signal
         });
-        
+        _manualSaveAttempts.delete(file.path);
+
         clearTimeout(timeoutId);
 
         if (!response.ok) {
-            let detail = 'Failed to save metadata';
+            let detail = t('manual.save_failed_reason');
             try { const j = await response.json(); detail = j.detail || detail; } catch (_) {}
             throw new Error(detail);
         }
 
         const data = await response.json();
+        _manualFailedDrafts.delete(file.path);
 
         // Template rename happened server-side — track the file under its NEW
         // path (matchedResults, catalog states, any later rename all key on it).
-        const oldPath = currentManualFile.path;
-        if (data.new_path && data.new_path !== currentManualFile.path) {
-            currentManualFile = { ...currentManualFile,
-                path: data.new_path,
-                filename: data.new_path.split('/').pop(),
-                name: data.new_path.split('/').pop() };
+        const savedPath = data.new_path || path;
+        if (savedPath !== path) {
+            _manualMovedPaths.set(path, savedPath);
+            _manualFileKeys.set(savedPath, key);
         }
+        const savedName = savedPath.split('/').pop();
+        const savedFile = savedPath === file.path ? file
+            : { ...file, path: savedPath, filename: savedName, name: savedName };
         if (data.rename_note) {
-            showToast(t('manual.rename_skipped'), data.rename_note, 'info', 5000);
+            showToast(t('manual.rename_skipped'), data.rename_note, 'info', MANUAL_TOAST_MS);
+        }
+        if (data.poster_note) {
+            showToast(t('manual.poster_skipped'), data.poster_note, 'info', MANUAL_TOAST_MS);
         }
 
-        // Create a manual match result and add it to matchedResults
-        const manualMatch = {
-            original: currentManualFile,
-            match: {
-                id: 'manual',
-                title: metadata.title,
-                site: metadata.site,
-                performers: metadata.performers,
-                release_date: metadata.release_date,
-                tags: metadata.tags,
-                thumbnail_url: data.thumbnail_url,
-                manual_entry: true
-            },
-            confidence: 100
+        // The match keeps everything the scene carried; the server's accepted
+        // values replace only the fields it was sent.
+        const match = {
+            ...scene,
+            ...data.metadata,
+            thumbnail_url: data.thumbnail_url || scene.thumbnail_url || null,
+            manual_entry: true,
         };
-        
-        // Update or add to matchedResults (match by the PRE-rename path too, so
-        // a template-renamed file replaces its old row instead of duplicating).
-        const existingIndex = matchedResults.findIndex(
-            r => r.original.path === currentManualFile.path || r.original.path === oldPath);
+        if (Array.isArray(scene.performer_genders)) match.performer_genders = scene.performer_genders;
+
+        // Update this file's row, found by any path it has had.
+        const paths = new Set([file.path, path, savedPath]);
+        const existingIndex = matchedResults.findIndex(r => paths.has(r.original.path));
         if (existingIndex >= 0) {
-            matchedResults[existingIndex] = manualMatch;
+            matchedResults[existingIndex] = {
+                ...matchedResults[existingIndex], original: savedFile, match, confidence: 100 };
         } else {
-            matchedResults.push(manualMatch);
+            matchedResults.push({ original: savedFile, match, confidence: 100 });
         }
         
         // Refresh display
         displayMatches();
 
         hideBgJob();
+        const failedCompanions = (data.companions || []).filter(c => !c.success);
+        if (failedCompanions.length) {
+            showToast(t('manual.saved_title'), t('rename.companions_failed', {
+                n: failedCompanions.length,
+                name: failedCompanions[0].old_path.split('/').pop(),
+                reason: failedCompanions[0].error || '',
+            }), 'error', COMPANION_WARNING_TOAST_MS);
+        }
 
         // NFO sidecar is written → metadata is durable immediately. If a
         // container embed was requested it now runs in the background; reuse the
@@ -600,16 +875,23 @@ async function saveManualMetadata() {
     } catch (error) {
         clearTimeout(timeoutId);
         hideBgJob();
+        // Nothing typed is lost: Edit on this file brings the draft back.
+        _manualFailedDrafts.set(file.path, scene);
+        const title = t('manual.save_failed_title', { name: displayName });
+        const kept = t('manual.draft_kept');
         if (error.name === 'AbortError') {
-            showToast('Save timed out', 'The file may be too large or the server is busy. Try again.', 'error', 5000);
+            showToast(title, `${t('error.save_timeout')} ${kept}`, 'error', MANUAL_TOAST_MS);
             showStatus(t('error.save_timeout'), 'error');
         } else if (!navigator.onLine || error.message === 'Failed to fetch' || error.message.includes('NetworkError')) {
-            showToast('Connection error', 'Could not reach the server. Check that the container is running.', 'error', 5000);
+            showToast(title, `${t('error.save_network')} ${kept}`, 'error', MANUAL_TOAST_MS);
             showStatus(t('error.save_network'), 'error');
         } else {
-            showToast('Save failed', error.message, 'error', 5000);
+            showToast(title, `${error.message} ${kept}`, 'error', MANUAL_TOAST_MS);
             showStatus(t('error.save_generic', { message: error.message }), 'error');
         }
     }
 }
 
+
+// The drawer shows the form's current values, which may have changed while it was closed.
+document.getElementById('manual-sources')?.addEventListener('toggle', _renderManualSources);

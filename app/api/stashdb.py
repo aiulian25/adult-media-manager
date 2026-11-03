@@ -22,6 +22,9 @@ from typing import Optional
 
 import httpx
 
+from app.core.catalog import PHASH_FRAME_DECIMAL, PHASH_SPRITE_HEX
+from app.core.operations import child_processes
+from app.core.provider_budget import ERROR_AUTH, ERROR_REJECTED, LookupErrors, ProviderBudget, describe, error_kind
 from app.core.tools import ffmpeg_path, ffprobe_path
 
 GRAPHQL_ENDPOINT = "https://stashdb.org/graphql"
@@ -118,6 +121,11 @@ def compute_oshash(file_path: Path) -> Optional[str]:
     """
     Compute the OpenSubtitles/OSHash fingerprint of a file.
     StashDB stores this under algorithm=OSHASH.
+
+    A lookup fingerprint, not proof of identity: it covers the size and the first
+    and last 64 KB only, so files differing in between hash equal. Never treat a
+    match as "same content" before changing a file.
+
     Returns a 16-character lowercase hex string, or None on error.
     """
     try:
@@ -156,11 +164,17 @@ def compute_oshash(file_path: Path) -> Optional[str]:
 #   "frame" — the legacy single-frame hash (decimal string), byte-for-byte
 #       today's behavior, for catalogs that must stay self-consistent.
 # A deployment-layer knob (like AMM_SCAN_PHASH); identical on every target.
-_PHASH_ALGO: str = os.getenv("AMM_PHASH_ALGO", "sprite").strip().lower()
+_PHASH_ALGO: str = (os.getenv("AMM_PHASH_ALGO") or "sprite").strip().lower()
 
 # Match-path budget for one pHash computation: the sprite needs 25 sequential
 # ffmpeg seeks (slow on NAS mounts); the legacy single frame needs one.
 PHASH_MATCH_TIMEOUT: int = 90 if _PHASH_ALGO == "sprite" else 20
+
+
+def phash_algorithm() -> str:
+    """How the pHashes this app computes are made and written, for storing beside
+    them (F12). The values themselves are unchanged."""
+    return PHASH_FRAME_DECIMAL if _PHASH_ALGO == "frame" else PHASH_SPRITE_HEX
 
 # The ffmpeg frame filter that defines the pHash *input pixels*. Both the async
 # extractor (match path) and the sync one (scan path) MUST use this identical
@@ -434,15 +448,26 @@ def compute_videophash_sync(file_path: Path) -> Optional[str]:
         return None
 
 
+async def _communicate_or_kill(process, timeout_seconds: float):
+    """Wait for a child's output; if it takes too long, or the caller gives up,
+    the child is killed rather than left decoding with nobody waiting for it."""
+    try:
+        return await asyncio.wait_for(process.communicate(), timeout=timeout_seconds)
+    except BaseException:
+        if process.returncode is None:
+            process.kill()
+        raise
+
+
 async def compute_videophash(file_path: Path) -> Optional[str]:
     """Stash-compatible sprite pHash (async, match path). None on any failure."""
     try:
-        probe = await asyncio.create_subprocess_exec(
+        probe = await child_processes.spawn(
             ffprobe_path(), "-v", "quiet", "-print_format", "json",
             "-show_entries", "format=duration", str(file_path),
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
         )
-        probe_out, _ = await asyncio.wait_for(probe.communicate(), timeout=15)
+        probe_out, _ = await _communicate_or_kill(probe, 15)
         if probe.returncode != 0:
             return None
         duration = float(json.loads(probe_out or b"{}")
@@ -454,12 +479,12 @@ async def compute_videophash(file_path: Path) -> Optional[str]:
         tile_w = _SPRITE_SCREENSHOT_WIDTH
         tile_h = 0
         for seek in _videophash_timestamps(duration):
-            ff = await asyncio.create_subprocess_exec(
+            ff = await child_processes.spawn(
                 *_sprite_frame_cmd(file_path, seek),
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
             )
-            raw, _ = await asyncio.wait_for(ff.communicate(), timeout=30)
+            raw, _ = await _communicate_or_kill(ff, 30)
             if ff.returncode != 0 or len(raw) < tile_w * 2 * 3:
                 return None
             if tile_h == 0:
@@ -505,12 +530,12 @@ async def _compute_frame_phash(file_path: Path) -> Optional[str]:
             "-show_entries", "format=duration",
             str(file_path),
         ]
-        probe = await asyncio.create_subprocess_exec(
+        probe = await child_processes.spawn(
             *probe_cmd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
         )
-        probe_out, _ = await asyncio.wait_for(probe.communicate(), timeout=15)
+        probe_out, _ = await _communicate_or_kill(probe, 15)
         if probe.returncode != 0:
             return None
 
@@ -528,12 +553,12 @@ async def _compute_frame_phash(file_path: Path) -> Optional[str]:
             "-f", "rawvideo", "-pix_fmt", "gray",
             "pipe:1",
         ]
-        ff = await asyncio.create_subprocess_exec(
+        ff = await child_processes.spawn(
             *frame_cmd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
         )
-        raw, _ = await asyncio.wait_for(ff.communicate(), timeout=30)
+        raw, _ = await _communicate_or_kill(ff, 30)
         if ff.returncode != 0 or len(raw) < 1024:
             return None
 
@@ -594,23 +619,23 @@ def _compute_frame_phash_sync(file_path: Path) -> Optional[str]:
 
 # ─── Client ────────────────────────────────────────────────────────────────────
 
+_NOT_AUTHORIZED = "not authorized"
+
+
+class GraphQLError(RuntimeError):
+    """StashDB answered, with errors instead of data."""
+
+
 def _classify_error(exc: Exception) -> str:
-    """Map a lookup failure to a user-meaningful kind: auth | rate_limit | network.
+    """Map a lookup failure to a user-meaningful kind: auth | rate_limit | rejected | network.
 
     StashDB signals a bad key either as HTTP 401/403 or as a GraphQL
     "not authorized" error depending on the deployment — both classify as
     "auth". Raw exception text stays server-side (F15).
     """
-    if isinstance(exc, httpx.HTTPStatusError):
-        code = exc.response.status_code
-        if code in (401, 403):
-            return "auth"
-        if code == 429:
-            return "rate_limit"
-        return "network"
-    if isinstance(exc, RuntimeError) and "not authorized" in str(exc).lower():
-        return "auth"
-    return "network"
+    if isinstance(exc, GraphQLError):
+        return ERROR_AUTH if _NOT_AUTHORIZED in str(exc).lower() else ERROR_REJECTED
+    return error_kind(exc)
 
 
 class StashDBClient:
@@ -621,13 +646,15 @@ class StashDBClient:
     STASHDB_API_KEY environment variable.
     """
 
+    # Kind of the most recent lookup failure (auth/rate_limit/network), None
+    # after a clean call; reset on entry to each lookup. Kept per asyncio task
+    # (R18), so a failure in one file's lookup never labels another's (F15).
+    last_error = LookupErrors("stashdb")
+
     def __init__(self, api_key: Optional[str] = None):
         self.api_key = api_key or os.getenv("STASHDB_API_KEY")
-        # Kind of the most recent lookup failure (auth/rate_limit/network),
-        # None after a clean call. Reset on ENTRY to each lookup so a stale
-        # flag can't mislabel a later success; cross-task attribution under
-        # concurrency is harmless — the classified conditions are global (F15).
-        self.last_error: Optional[str] = None
+        # Every request goes through one budget, shared by all match runs (R18).
+        self.budget = ProviderBudget()
         if not self.api_key:
             raise ValueError(
                 "StashDB API key required. Set STASHDB_API_KEY environment variable. "
@@ -649,15 +676,21 @@ class StashDBClient:
 
     # ── low-level ──────────────────────────────────────────────────────
 
-    async def _query(self, query: str, variables: dict) -> dict:
-        resp = await self._client.post(
+    async def _query(self, query: str, variables: dict, merge: bool = True) -> dict:
+        """One GraphQL call through the budget. A lookup already in flight with the
+        same variables is not sent twice; a mutation passes ``merge=False``."""
+        key = (query, json.dumps(variables, sort_keys=True)) if merge else None
+        resp = await self.budget.request(lambda: self._client.post(
             GRAPHQL_ENDPOINT,
             json={"query": query, "variables": variables},
-        )
+        ), key=key)
         resp.raise_for_status()
         body = resp.json()
         if "errors" in body:
-            raise RuntimeError(f"StashDB GraphQL error: {body['errors']}")
+            error = GraphQLError(f"StashDB GraphQL error: {body['errors']}")
+            if _classify_error(error) == ERROR_AUTH:
+                self.budget.reject_credentials()
+            raise error
         return body.get("data", {})
 
     # ── public ─────────────────────────────────────────────────────────
@@ -680,7 +713,7 @@ class StashDBClient:
             return [self._parse(s) for s in data.get("searchScene", [])]
         except Exception as exc:
             self.last_error = _classify_error(exc)
-            print(f"StashDB search error ({self.last_error}): {exc}")
+            print(f"StashDB search error ({self.last_error}): {describe(exc)}")
             return []
 
     async def find_scene_by_id(self, scene_id: str) -> Optional[StashDBScene]:
@@ -723,7 +756,7 @@ class StashDBClient:
             return [self._parse(s) for s in flat]
         except Exception as exc:
             self.last_error = _classify_error(exc)
-            print(f"StashDB fingerprint error ({self.last_error}): {exc}")
+            print(f"StashDB fingerprint error ({self.last_error}): {describe(exc)}")
             return []
 
     async def find_by_fingerprints_batch(
@@ -738,6 +771,10 @@ class StashDBClient:
         ``groups[i]``, empty list on no hit — or **None on a transport/query
         error** so callers can fall back to the per-file path (which retries
         the fingerprint tier itself) instead of silently losing accuracy.
+
+        A position the server didn't answer, or answered with something that
+        isn't a list, is None too: that file was not searched, which is not the
+        same as a miss.
         """
         if not groups:
             return []
@@ -745,14 +782,13 @@ class StashDBClient:
         try:
             data = await self._query(_Q_FINGERPRINTS, {"fingerprints": groups})
             nested = data.get("findScenesBySceneFingerprints") or []
-            out = [[self._parse(s) for s in (grp or [])] for grp in nested]
-            # Positional contract: pad if the server returned fewer groups.
-            while len(out) < len(groups):
-                out.append([])
+            out = [[self._parse(s) for s in grp] if isinstance(grp, list) else None
+                   for grp in nested[:len(groups)]]
+            out.extend([None] * (len(groups) - len(out)))
             return out
         except Exception as exc:
             self.last_error = _classify_error(exc)
-            print(f"StashDB batch fingerprint error ({self.last_error}): {exc}")
+            print(f"StashDB batch fingerprint error ({self.last_error}): {describe(exc)}")
             return None
 
     async def submit_fingerprint(
@@ -790,11 +826,11 @@ class StashDBClient:
                     "scene_id": scene_id,
                     "fingerprint": {"hash": value, "algorithm": algorithm,
                                     "duration": dur},
-                }})
+                }}, merge=False)
                 ok = True
             except Exception as exc:
                 kind = _classify_error(exc)
-                print(f"StashDB fingerprint submission error ({kind}): {exc}")
+                print(f"StashDB fingerprint submission error ({kind}): {describe(exc)}")
         return ok
 
     # ── parsing ────────────────────────────────────────────────────────

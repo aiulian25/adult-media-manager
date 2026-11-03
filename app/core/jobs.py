@@ -36,6 +36,7 @@ from typing import Optional
 
 _SCHEMA_VERSION = 1
 _TERMINAL = ("complete", "interrupted")
+_INTERRUPTED_LISTED = 20
 
 
 class JobStore:
@@ -97,9 +98,11 @@ class JobStore:
             return
         try:
             with self._lock:
+                # Callers write from a thread pool, so an older count can arrive
+                # after a newer one. It must not overwrite it.
                 self._conn.execute(
-                    "UPDATE jobs SET done=?, warnings=?, updated_at=? WHERE id=?",
-                    (done, json.dumps(warnings or []), time.time(), job_id),
+                    "UPDATE jobs SET done=?, warnings=?, updated_at=? WHERE id=? AND done<=?",
+                    (done, json.dumps(warnings or []), time.time(), job_id, done),
                 )
                 self._conn.commit()
         except Exception as e:
@@ -198,6 +201,26 @@ class JobStore:
                 "created_at": r["created_at"],
                 "updated_at": r["updated_at"],
             }
+            for r in rows
+        ]
+
+    def list_interrupted(self) -> list:
+        """Jobs a stop cut short, newest first, as summaries for job discovery."""
+        if not self._conn:
+            return []
+        try:
+            with self._lock:
+                rows = self._conn.execute(
+                    "SELECT id, kind, total, done, updated_at FROM jobs "
+                    "WHERE status='interrupted' ORDER BY updated_at DESC LIMIT ?",
+                    (_INTERRUPTED_LISTED,),
+                ).fetchall()
+        except Exception as e:
+            print(f"WARNING: job store list_interrupted failed: {e}")
+            return []
+        return [
+            {"job_id": r["id"], "kind": r["kind"], "total": r["total"],
+             "done": r["done"], "status": "interrupted", "updated_at": r["updated_at"]}
             for r in rows
         ]
 

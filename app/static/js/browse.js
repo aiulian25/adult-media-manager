@@ -46,6 +46,8 @@ function _bEl(tag, cls, text) {
 function _bDirRow(item, i) {
     const row = _bEl('div', 'b-row dir');
     row.dataset.didx = String(i);
+    row.setAttribute('role', 'button');
+    row.tabIndex = -1;
     row.appendChild(_bEl('span', 'b-cb'));
     const name = _bEl('span', 'b-name');
     // ".." already reads as a path; every other directory gets the shell's
@@ -53,7 +55,9 @@ function _bDirRow(item, i) {
     name.append(document.createTextNode(item.name === '..' ? '../' : item.name));
     if (item.name !== '..') name.appendChild(_bEl('i', null, '/'));
     row.appendChild(name);
-    row.appendChild(_bEl('span', 'b-enter', '›'));
+    const chevron = _bEl('span', 'b-enter', '›');
+    chevron.setAttribute('aria-hidden', 'true');
+    row.appendChild(chevron);
     return row;
 }
 
@@ -61,6 +65,9 @@ function _bDirRow(item, i) {
 function _bFileRow(item, i, isSelected) {
     const row = _bEl('div', `b-row file${isSelected ? ' is-sel' : ''}`);
     row.dataset.fidx = String(i);
+    row.setAttribute('role', 'checkbox');
+    row.setAttribute('aria-checked', String(isSelected));
+    row.tabIndex = -1;
     const wrap = _bEl('span', 'b-cb');
     const cb = document.createElement('input');
     cb.type = 'checkbox';
@@ -69,7 +76,7 @@ function _bFileRow(item, i, isSelected) {
     // Visual indicator only: the delegated row handler owns selection so that
     // Shift-range and Ctrl-toggle work from anywhere on the row.
     cb.style.pointerEvents = 'none';
-    cb.setAttribute('aria-label', item.name);
+    cb.setAttribute('aria-hidden', 'true');
     wrap.appendChild(cb);
     row.appendChild(wrap);
     row.appendChild(_bEl('span', 'b-name', item.name));
@@ -80,6 +87,8 @@ function _bFileRow(item, i, isSelected) {
 
 async function loadBrowseDirectory(path) {
     const list = document.getElementById('browse-list');
+    // Opening a folder from the keyboard keeps the keyboard in the listing.
+    const keyboardInList = list.contains(document.activeElement);
     document.getElementById('browse-path').textContent = path;
     list.replaceChildren(_bEl('div', 'b-empty', t('browse.loading')));
 
@@ -117,6 +126,9 @@ async function loadBrowseDirectory(path) {
 
         if (frag.childNodes.length) list.replaceChildren(frag);
         else list.replaceChildren(_bEl('div', 'b-empty', t('browse.empty')));
+        const firstRow = list.querySelector('.b-row');
+        if (firstRow) firstRow.tabIndex = 0;
+        if (firstRow && keyboardInList) firstRow.focus();
         updateSelectionCounter();
         updateBrowseBackBtn();
 
@@ -181,6 +193,7 @@ function _setFileIdxSelected(idx, selected) {
     const row = document.querySelector(`.b-row.file[data-fidx="${idx}"]`);
     if (row) {
         row.classList.toggle('is-sel', selected);
+        row.setAttribute('aria-checked', String(selected));
         const cb = row.querySelector('input[type="checkbox"]');
         if (cb) cb.checked = selected;
     }
@@ -212,9 +225,38 @@ function _setBrowseFocus(idx) {
     const row = document.querySelector(`.b-row.file[data-fidx="${idx}"]`);
     if (row) {
         row.classList.add('is-foc');
-        row.scrollIntoView({ block: 'nearest' });
+        _takeBrowseRowFocus(row);
     }
     browseFocusIdx = idx;
+}
+
+/** The listing has one tab stop, the row last moved to; arrows move it. */
+function _takeBrowseRowFocus(row) {
+    document.querySelectorAll('#browse-list .b-row').forEach(other => { other.tabIndex = -1; });
+    row.tabIndex = 0;
+    row.focus();
+    row.scrollIntoView({ block: 'nearest' });
+}
+
+function _openBrowseDirRow(row) {
+    const path = (window._browseDirs || [])[parseInt(row.dataset.didx, 10)];
+    if (path != null) navigateDir(path);
+}
+
+/** Arrow-key move to `row`; with Shift between files, extend the range. */
+function _moveBrowseFocus(fromRow, row, extend) {
+    if (!row.classList.contains('file')) {
+        document.querySelectorAll('.b-row.file.is-foc').forEach(el => el.classList.remove('is-foc'));
+        browseFocusIdx = -1;
+        _takeBrowseRowFocus(row);
+        return;
+    }
+    const idx = parseInt(row.dataset.fidx, 10);
+    if (extend && fromRow.classList.contains('file')) {
+        if (browseAnchorIdx < 0) browseAnchorIdx = parseInt(fromRow.dataset.fidx, 10);
+        _selectFileRange(browseAnchorIdx, idx);
+    }
+    _setBrowseFocus(idx);
 }
 
 /** Delegated click on a file row — handles plain, Ctrl (toggle) and Shift (range). */
@@ -239,40 +281,44 @@ function toggleFileSelection(filePath) {
     updateSelectionCounter();
 }
 
-// Keyboard selection (files mode): ↑/↓ move focus, Space toggles, Shift+↑/↓
-// extends a range, Ctrl/Cmd+A selects all, Home/End jump, Enter confirms.
+// Keyboard in the listing: ↑/↓ move between folders and files, Home/End jump,
+// Enter or Space opens a folder, Space toggles a file, Shift+↑/↓ extends a file
+// range, Ctrl/Cmd+A selects all files, Enter confirms the selection. Only while
+// focus is on a row, so Space and Enter on every other control keep their meaning.
 function onBrowseKeydown(e) {
     if (browseModal.classList.contains('hidden')) return;
-    if (browseSelectionMode !== 'files') return;
-    const n = (window._browsePaths || []).length;
-    if (n === 0) return;
+    const list = document.getElementById('browse-list');
+    const row = document.activeElement && document.activeElement.closest('.b-row');
+    if (!row || !list.contains(row)) return;
+    const rows = [...list.querySelectorAll('.b-row')];
+    const at = rows.indexOf(row);
+    const isFile = row.classList.contains('file');
+    const fileIdx = isFile ? parseInt(row.dataset.fidx, 10) : -1;
+    const isSpace = e.key === ' ' || e.key === 'Spacebar';
 
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         e.preventDefault();
         const step = e.key === 'ArrowDown' ? 1 : -1;
-        const next = browseFocusIdx < 0 ? 0 : browseFocusIdx + step;
-        if (e.shiftKey) {
-            if (browseAnchorIdx < 0) browseAnchorIdx = browseFocusIdx < 0 ? 0 : browseFocusIdx;
-            _selectFileRange(browseAnchorIdx, Math.max(0, Math.min(n - 1, next)));
-        }
-        _setBrowseFocus(next);
-    } else if (e.key === ' ' || e.key === 'Spacebar') {
+        _moveBrowseFocus(row, rows[Math.max(0, Math.min(rows.length - 1, at + step))], e.shiftKey);
+    } else if (e.key === 'Home' || e.key === 'End') {
         e.preventDefault();
-        if (browseFocusIdx < 0) _setBrowseFocus(0);
-        _toggleFileIdx(browseFocusIdx);
-        browseAnchorIdx = browseFocusIdx;
+        _moveBrowseFocus(row, e.key === 'Home' ? rows[0] : rows[rows.length - 1], false);
+    } else if (!isFile && (e.key === 'Enter' || isSpace)) {
+        e.preventDefault();
+        _openBrowseDirRow(row);
+    } else if (isFile && isSpace) {
+        e.preventDefault();
+        _toggleFileIdx(fileIdx);
+        browseAnchorIdx = fileIdx;
         updateSelectionCounter();
-    } else if ((e.ctrlKey || e.metaKey) && (e.key === 'a' || e.key === 'A')) {
+    } else if (isFile && (e.ctrlKey || e.metaKey) && (e.key === 'a' || e.key === 'A')) {
         e.preventDefault();
         _selectAllFiles();
         browseAnchorIdx = 0;
-        _setBrowseFocus(n - 1);
-    } else if (e.key === 'Home') {
-        e.preventDefault(); _setBrowseFocus(0);
-    } else if (e.key === 'End') {
-        e.preventDefault(); _setBrowseFocus(n - 1);
-    } else if (e.key === 'Enter') {
-        if (selectedFiles.length > 0) { e.preventDefault(); selectBrowseFolder(); }
+        _setBrowseFocus((window._browsePaths || []).length - 1);
+    } else if (isFile && e.key === 'Enter' && selectedFiles.length > 0) {
+        e.preventDefault();
+        selectBrowseFolder();
     }
 }
 
@@ -355,9 +401,7 @@ function selectBrowseFolder() {
             // both kinds now go through this one delegated handler.
             const dir = e.target.closest('.b-row.dir');
             if (dir && list.contains(dir)) {
-                const d = parseInt(dir.dataset.didx, 10);
-                const path = (window._browseDirs || [])[d];
-                if (path != null) navigateDir(path);
+                _openBrowseDirRow(dir);
                 return;
             }
             const row = e.target.closest('.b-row.file');
@@ -555,9 +599,14 @@ async function undoLastRename() {
             if (!response.ok) throw new Error('Failed to undo');
 
             const data = await response.json();
-            if (data.success) {
+            if (data.partial) {
+                _showPartialRevert(t('history.undo'), data.group);
+                loadHistory();
+            } else if (data.success) {
                 showToast(t('history.undo'), t('undo.success'), 'success');
                 loadHistory();
+            } else if (data.code === 'busy') {
+                showToast(t('history.undo'), t('history.revert_busy'), 'info');
             } else {
                 showToast(t('history.undo'), t('undo.none'), 'info');
             }
@@ -573,11 +622,24 @@ function _revertCodeMsg(code) {
     const map = {
         already_reverted: 'history.revert_already',
         source_exists:    'history.revert_source_exists',
+        target_changed:   'history.revert_target_changed',
+        source_missing:   'history.revert_source_missing',
+        legacy_unverified: 'history.revert_legacy',
         not_revertible:   'history.revert_not_revertible',
         forbidden:        'history.revert_forbidden',
+        busy:             'history.revert_busy',
         error:            'history.revert_error',
     };
     return t(map[code] || 'history.revert_error');
+}
+
+/** Some files of a group came back and some did not: say so, with the first reason. */
+function _showPartialRevert(title, group) {
+    const restored = group.filter(member => member.ok).length;
+    const firstFailure = group.find(member => !member.ok);
+    showToast(title,
+              `${t('history.group_partial', { n: restored, total: group.length })} ${_revertCodeMsg(firstFailure.code)}`,
+              'info', 10000);
 }
 
 /** Revert a single history entry by id (per-row Revert button). */
@@ -594,7 +656,9 @@ async function revertHistoryEntry(id, btnEl) {
             showToast(t('history.revert_title'), data.detail || resp.statusText, 'error');
             return;
         }
-        if (data.success) {
+        if (data.partial) {
+            _showPartialRevert(t('history.revert_title'), data.group);
+        } else if (data.success) {
             // Grouped revert (F10): report how many of the set came back.
             if (Array.isArray(data.group) && data.group.length > 1) {
                 const ok = data.group.filter(g => g.ok).length;
@@ -620,6 +684,7 @@ async function revertHistoryEntry(id, btnEl) {
 // identical or — with AMM_SCAN_PHASH — near-identical files). Read-only; the only
 // action is dropping a copy from the current working list (never deletes on disk).
 let _libraryGroups = [];   // last-fetched duplicate groups, for in-place re-render
+let _libraryComplete = true;   // false when the server says a group may be missing
 
 async function openLibraryModal() {
     document.getElementById('library-modal').classList.remove('hidden');
@@ -635,7 +700,9 @@ async function openLibraryModal() {
         ]);
         if (!statsResp.ok || !dupesResp.ok) throw new Error(t('library.load_failed'));
         const stats = await statsResp.json();
-        _libraryGroups = (await dupesResp.json()).groups || [];
+        const report = await dupesResp.json();
+        _libraryGroups = report.groups || [];
+        _libraryComplete = report.complete !== false;
 
         statsEl.innerHTML = _libraryStatTiles(stats);
         _renderLibraryDupes();
@@ -712,11 +779,14 @@ function _isInWorkingList(path) {
 
 function _renderLibraryDupes() {
     const dupesEl = document.getElementById('library-dupes');
+    const incomplete = _libraryComplete
+        ? ''
+        : `<div class="library-empty">${escapeHtml(t('library.dupes_incomplete'))}</div>`;
     if (!_libraryGroups.length) {
-        dupesEl.innerHTML = `<div class="library-empty">${escapeHtml(t('library.dupes_none'))}</div>`;
+        dupesEl.innerHTML = incomplete || `<div class="library-empty">${escapeHtml(t('library.dupes_none'))}</div>`;
         return;
     }
-    dupesEl.innerHTML = _libraryGroups.map((g, gi) => {
+    dupesEl.innerHTML = incomplete + _libraryGroups.map((g, gi) => {
         const kindLabel = g.kind === 'phash' ? t('library.similar') : t('library.identical');
         const paths = g.paths || [];
         const sizes = g.sizes || [];
@@ -731,9 +801,10 @@ function _renderLibraryDupes() {
                         ${removeBtn}
                     </div>`;
         }).join('');
-        // Resolve (F16) is offered ONLY for byte-identical groups — pHash groups
-        // are different encodes of the same scene, not safe to auto-reclaim
-        // (the server re-verifies content anyway and would refuse them).
+        // Resolve (F16) is offered ONLY for same-fingerprint groups — pHash groups
+        // are different encodes of the same scene, not safe to auto-reclaim.
+        // The fingerprint is sampled, so these are candidates until the server
+        // compares whole files on Resolve.
         const resolveBtn = g.kind === 'oshash' && paths.length > 1
             ? `<button class="glass-btn library-resolve-btn" data-group="${gi}">${escapeHtml(t('library.resolve'))}</button>`
             : '';
@@ -772,6 +843,7 @@ function _openResolvePanel(gi) {
 
     const word = t('library.resolve_confirm_word');
     panel.innerHTML = `
+        <div class="library-resolve-keep-label">${escapeHtml(t('library.resolve_verify_note'))}</div>
         <div class="library-resolve-keep-label">${escapeHtml(t('library.resolve_keep'))}</div>
         ${radios}
         <div class="library-resolve-controls">
@@ -809,6 +881,15 @@ function _openResolvePanel(gi) {
     update();
 }
 
+const RESOLVE_ERROR_KEYS = {
+    not_same_fs: 'library.resolve_not_same_fs',
+    busy: 'library.resolve_busy',
+    hash_mismatch: 'library.resolve_not_identical',
+    hash_failed: 'library.resolve_unreadable',
+    not_regular_file: 'library.resolve_not_regular',
+    changed_during_verify: 'library.resolve_changed',
+};
+
 async function _resolveGroup(gi) {
     const g = _libraryGroups[gi];
     const panel = document.getElementById(`resolve-panel-${gi}`);
@@ -829,15 +910,18 @@ async function _resolveGroup(gi) {
         if (!resp.ok) {
             const detail = data.detail || {};
             const code = typeof detail === 'object' ? detail.code : null;
-            const msg = code === 'not_same_fs'
-                ? t('library.resolve_not_same_fs')
-                : (typeof detail === 'string' ? detail : (code || resp.statusText));
+            const localizedCode = RESOLVE_ERROR_KEYS[code];
+            const fallback = typeof detail === 'string' ? detail : (code || resp.statusText);
+            const msg = localizedCode ? t(localizedCode) : fallback;
             showToast(t('library.resolve'), msg, 'error', 8000);
             return;
         }
-        showToast(t('library.resolve'),
-                  t('library.resolve_done', { size: formatFileSize(data.freed_bytes || 0) }),
-                  data.success ? 'success' : 'info', 8000);
+        const resolved = (data.results || []).filter(r => r.ok).length;
+        const size = formatFileSize(data.freed_bytes || 0);
+        const summary = data.success
+            ? t('library.resolve_done', { size })
+            : t('library.resolve_partial', { done: resolved, total: remove.length, size });
+        showToast(t('library.resolve'), summary, data.success ? 'success' : 'error', 8000);
         openLibraryModal();   // re-fetch stats + groups; resolved group disappears
     } catch (err) {
         showToast(t('library.resolve'), err.message, 'error', 8000);

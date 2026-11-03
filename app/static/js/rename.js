@@ -87,7 +87,8 @@ async function renameFiles() {
         const res = await fetch('/api/rename', {
             method: 'POST',
             headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({ operations, action: 'test' })
+            // The mode decides which files a rename can serve, so the preview needs it too.
+            body: JSON.stringify({ operations, action: 'test', embed_mode: embedMode })
         });
         if (!res.ok) throw new Error((await res.json()).detail || 'Preview failed');
         const preview = await res.json();
@@ -190,6 +191,9 @@ function _showRenamePreviewModal(testResults, operations, actionType, embedMode 
     };
     if (collisions.length) addCallout('🔀', t('rename.preview_collisions', { n: collisions.length }), collisions);
     if (truncated.length)  addCallout('✂️', t('rename.preview_truncated',  { n: truncated.length  }), truncated);
+    const createsLinks = actionType === 'hardlink' || actionType === 'symlink';
+    if (embedMode === 'embed' || embedMode === 'remux_only') addCallout('🛡️', t('rename.preview_remux_policy'), []);
+    if (createsLinks && embedMode !== 'nfo_only') addCallout('🔗', t('rename.preview_link_policy'), []);
     if (sharedDir) {
         const line = el('div', 'pm-base');
         line.append(document.createTextNode(t('preview_modal.folder_label') + ' '));
@@ -285,9 +289,11 @@ function _showRenamePreviewModal(testResults, operations, actionType, embedMode 
 const RENAME_QUEUE_KEY = 'amm_rename_queue';
 const CHUNK_SIZE       = 10;
 const LARGE_BATCH      = 20;
+const OPERATION_ID_BYTES = 16;
 // R2: remember the active embed job so a page refresh can re-attach to its
 // durable progress (the backend persists the job; see /api/embed-status).
 const EMBED_JOB_KEY    = 'amm_embed_job';
+const EMBED_JOBS_REMEMBERED = 8;
 
 /**
  * Remember which embed job to re-attach to after a refresh.
@@ -302,9 +308,39 @@ const EMBED_JOB_KEY    = 'amm_embed_job';
  * @param {number} total - files expected, for the pre-first-poll banner only
  */
 function _saveEmbedJob(jobId, total) {
+    const others = _loadEmbedJobs().filter(job => job.jobId !== jobId);
+    _writeEmbedJobs([{ jobId, total }, ...others]);
+}
+
+/**
+ * Every job this browser still holds a handle for, most recent first.
+ *
+ * The stored value is the most recent job with `others` beside it, so a value
+ * written before there could be several is simply a job with no others.
+ */
+function _loadEmbedJobs() {
     try {
-        localStorage.setItem(EMBED_JOB_KEY, JSON.stringify({ jobId, total }));
+        const stored = JSON.parse(localStorage.getItem(EMBED_JOB_KEY));
+        if (!stored || !stored.jobId) return [];
+        return [{ jobId: stored.jobId, total: stored.total }, ...(stored.others || [])];
+    } catch {
+        return [];
+    }
+}
+
+function _writeEmbedJobs(jobs) {
+    try {
+        if (jobs.length === 0) {
+            localStorage.removeItem(EMBED_JOB_KEY);
+            return;
+        }
+        const [newest, ...others] = jobs.slice(0, EMBED_JOBS_REMEMBERED);
+        localStorage.setItem(EMBED_JOB_KEY, JSON.stringify({ ...newest, others }));
     } catch {}
+}
+
+function _forgetEmbedJob(jobId) {
+    _writeEmbedJobs(_loadEmbedJobs().filter(job => job.jobId !== jobId));
 }
 
 /**
@@ -313,11 +349,11 @@ function _saveEmbedJob(jobId, total) {
  * @param {Array}  remaining  - operations not yet attempted
  * @param {string} actionType - 'move'|'copy'|'hardlink'
  */
-function _saveRenameQueue(remaining, actionType, embedMode = 'embed') {
+function _saveRenameQueue(remaining, actionType, embedMode = 'embed', batchId = null) {
     if (remaining.length === 0) {
         localStorage.removeItem(RENAME_QUEUE_KEY);
     } else {
-        localStorage.setItem(RENAME_QUEUE_KEY, JSON.stringify({ operations: remaining, actionType, embedMode }));
+        localStorage.setItem(RENAME_QUEUE_KEY, JSON.stringify({ operations: remaining, actionType, embedMode, batchId }));
     }
 }
 
@@ -329,21 +365,39 @@ function _loadRenameQueue() {
     } catch { return null; }
 }
 
+/** Same id on a retry means the server returns the first outcome, not a second run. */
+function _newOperationId() {
+    const bytes = crypto.getRandomValues(new Uint8Array(OPERATION_ID_BYTES));
+    return Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
+/** A lost connection may have lost only the response, so retry once with the same id. */
+async function _postRename(body) {
+    const request = () => fetch('/api/rename', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(body),
+    });
+    try {
+        return await request();
+    } catch (networkError) {
+        if (!body.operation_id) throw networkError;
+        return await request();
+    }
+}
+
 /**
  * Send a single chunk to /api/rename and return the parsed response data.
  * Throws on HTTP errors so the caller can decide whether to continue.
  */
-async function _sendChunk(chunk, actionType, embedMode = 'embed', embedJobId = null) {
-    const res = await fetch('/api/rename', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({
+async function _sendChunk(chunk, actionType, embedMode = 'embed', embedJobId = null, operationId = null) {
+    const res = await _postRename({
+            operation_id: operationId,
             operations: chunk, action: actionType, embed_mode: embedMode,
             on_conflict: document.getElementById('conflict-policy')?.value || 'suffix',
             // Chunk 2+ reports into chunk 1's embed job so the progress banner
             // counts the WHOLE batch, not just the last chunk (the "0 of 5" bug).
             embed_job_id: embedJobId,
-        })
     });
     if (!res.ok) {
         const err = await res.json().catch(() => ({}));
@@ -360,7 +414,7 @@ async function _sendChunk(chunk, actionType, embedMode = 'embed', embedJobId = n
  *
  * For test-mode and small batches the original single-request path is used.
  */
-async function _doRename(operations, actionType, embedMode = 'embed') {
+async function _doRename(operations, actionType, embedMode = 'embed', batchId = _newOperationId()) {
     btnRename.disabled = true;
     _eqReset();   // a new batch gets a fresh queue panel + auto-collapse policy
 
@@ -369,7 +423,8 @@ async function _doRename(operations, actionType, embedMode = 'embed') {
         showStatus(t(actionType === 'test' ? 'status.previewing' : 'status.renaming'));
         progressFill.style.width = '70%';
         try {
-            const data = await _sendChunk(operations, actionType, embedMode);
+            const data = await _sendChunk(operations, actionType, embedMode, null,
+                                          actionType === 'test' ? null : batchId);
             const successful = data.results.filter(r => r.success).length;
             progressFill.style.width = '100%';
             showStatus(t(actionType === 'test' ? 'status.preview_result' : 'status.renamed_result', { success: successful, total: operations.length }), 'success');
@@ -390,7 +445,7 @@ async function _doRename(operations, actionType, embedMode = 'embed') {
 
     // ── Large batch: chunked processing with per-chunk progress ───────────────
     // Persist full queue so a refresh can resume from where we left off.
-    _saveRenameQueue(operations, actionType, embedMode);
+    _saveRenameQueue(operations, actionType, embedMode, batchId);
 
     const total         = operations.length;
     const chunks        = [];
@@ -406,7 +461,10 @@ async function _doRename(operations, actionType, embedMode = 'embed') {
         progressFill.style.width = `${Math.round(((ci) / chunks.length) * 100)}%`;
 
         try {
-            const data = await _sendChunk(chunk, actionType, embedMode, embedJobId);
+            // Named by how many files remain, which a resumed queue reproduces
+            // exactly, so resending a chunk after a reload is still the same request.
+            const data = await _sendChunk(chunk, actionType, embedMode, embedJobId,
+                                          `${batchId}-${total - processed}`);
             allResults = allResults.concat(data.results);
             if (data.embed_job_id && data.embed_job_id !== embedJobId) {
                 embedJobId = data.embed_job_id;
@@ -428,7 +486,7 @@ async function _doRename(operations, actionType, embedMode = 'embed') {
 
             // Prune the persisted queue after each successful chunk
             const remaining = operations.slice(processed + chunk.length);
-            _saveRenameQueue(remaining, actionType, embedMode);
+            _saveRenameQueue(remaining, actionType, embedMode, batchId);
 
         } catch (err) {
             // Chunk network/server error: mark every file in this chunk as failed
@@ -592,6 +650,8 @@ let EMBED_POLL_INTERVAL_MS = 1000;
 // server-side (see embed_status in main.py), so staying fast costs nothing.
 let EMBED_POLL_FAST_LIMIT  = 600;    // consecutive UNCHANGED polls (= 10 quiet min)
 let EMBED_POLL_SLOW_MS     = 30000;
+const EMBED_STATUS_INVALID_ID = 400;
+const EMBED_STATUS_NOT_FOUND = 404;
 
 /**
  * Fingerprint of everything the user can SEE moving in an embed-status payload:
@@ -639,6 +699,15 @@ function _fmtEqDuration(sec) {
 }
 
 // Build ONE queue row (factory shared by full renders and the reconciler).
+const EMBED_STAGE_WAITING = 'waiting';
+
+/** The step a file is in; a wait for staging space also says for how long (F27). */
+function _eqStageLabel(f) {
+    const timedWait = f.stage === EMBED_STAGE_WAITING && Number.isFinite(f.stage_elapsed);
+    return timedWait ? t('embed.stage_waiting_for', { time: formatTimestamp(f.stage_elapsed) })
+                     : t('embed.stage_' + f.stage);
+}
+
 function _eqBuildRow(f) {
     const row = document.createElement('div');
     row.className = 'eq-row' + (f.status === 'embedding' ? ' is-active' : '');
@@ -686,7 +755,7 @@ function _eqBuildRow(f) {
     if (f.status === 'embedding' && f.stage) {
         const stage = document.createElement('span');
         stage.className = 'eq-stage';
-        stage.textContent = t('embed.stage_' + f.stage);
+        stage.textContent = _eqStageLabel(f);
         row.dataset.stage = f.stage;
         row.appendChild(stage);
     }
@@ -756,8 +825,12 @@ function _renderEmbedQueue(job) {
                         nr.classList.add('eq-row-flash');
                     }
                     row.replaceWith(nr);
-                } else if (f.status === 'embedding' && barState) {
-                    row.querySelector('.eq-ubar > i').style.width = f.progress + '%';
+                } else {
+                    if (f.status === 'embedding' && barState) {
+                        row.querySelector('.eq-ubar > i').style.width = f.progress + '%';
+                    }
+                    const stageLabel = row.querySelector('.eq-stage');
+                    if (stageLabel) stageLabel.textContent = _eqStageLabel(f);
                 }
             });
             const active = list.querySelector('.eq-row.is-active');
@@ -858,19 +931,102 @@ function _eqUpdateHead(panel, job, issues) {
 // or a finish from an older generation exits without touching anything.
 let _embedPollJobId = null;   // job whose poller currently owns the shared UI
 let _embedPollGen = 0;        // bumped on every claim
+let _embedPollWake = null;    // polls the owning job now instead of at its next turn
+
+// What this browser knows about the server's work. Only "terminal" means nothing
+// is running. Not being able to find out is a state of its own, never "finished".
+const EMBED_STATE_DISCOVERING = 'discovering';
+const EMBED_STATE_CONNECTED = 'connected';
+const EMBED_STATE_DISCONNECTED = 'disconnected';
+const EMBED_STATE_TERMINAL = 'terminal';
+let _embedSyncState = EMBED_STATE_DISCOVERING;
+let _embedDiscovery = null;       // the discovery in flight, shared by every caller
+let _embedDiscoveryFails = 0;
+let _embedDiscoveryTimer = null;
+
+function _embedRetryDelay(failures) {
+    return Math.min(EMBED_POLL_INTERVAL_MS * 2 ** failures, EMBED_POLL_SLOW_MS);
+}
+
+/**
+ * The server's list of jobs, or null if it could not be read.
+ * Only an answer in the shape this app serves counts: a proxy's error page isn't one.
+ */
+async function _fetchActiveJobs() {
+    try {
+        const res = await fetch('/api/jobs/active');
+        if (!res.ok) return null;
+        const body = await res.json();
+        return Array.isArray(body.jobs) ? body.jobs : null;
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * Find out what the server is doing, and watch it if anything is running.
+ *
+ * Handles this browser holds go first, even ones the server no longer lists as
+ * running: polling one is how its final state gets reported, and finishing it
+ * removes the handle and comes back here for the next.
+ */
+function _discoverEmbedJobs() {
+    if (_embedDiscovery) return _embedDiscovery;
+    if (_embedPollJobId !== null) return Promise.resolve();
+    clearTimeout(_embedDiscoveryTimer);
+    _embedSyncState = EMBED_STATE_DISCOVERING;
+    _embedDiscovery = _runEmbedDiscovery().finally(() => { _embedDiscovery = null; });
+    return _embedDiscovery;
+}
+
+async function _runEmbedDiscovery() {
+    const jobs = await _fetchActiveJobs();
+    if (_embedPollJobId !== null) return;   // a job started while this was waiting
+
+    const known = _loadEmbedJobs();
+    if (jobs === null) {
+        _embedSyncState = EMBED_STATE_DISCONNECTED;
+        _embedDiscoveryFails += 1;
+        if (known.length > 0) {
+            _pollEmbedStatus(known[0].jobId, known[0].total || 0);
+        } else {
+            _embedDiscoveryTimer = setTimeout(_discoverEmbedJobs, _embedRetryDelay(_embedDiscoveryFails));
+        }
+        if (typeof _showResumeBanner === 'function') _showResumeBanner();
+        return;
+    }
+
+    _embedDiscoveryFails = 0;
+    const running = jobs.find(job => !job.complete);
+    const next = known[0] || (running && { jobId: running.job_id, total: running.total });
+    if (next) {
+        _pollEmbedStatus(next.jobId, next.total || 0);
+    } else {
+        _embedSyncState = EMBED_STATE_TERMINAL;
+    }
+    if (typeof _showResumeBanner === 'function') _showResumeBanner();
+}
+
+/** The connection may be back, or another tab may have started work: look now. */
+function _embedRefresh() {
+    if (_embedPollWake) {
+        _embedPollWake();
+        return;
+    }
+    _discoverEmbedJobs();
+}
 
 /**
  * Is an embed job being watched right now?
  *
  * The one question other views need to ask before starting work of their own,
  * exposed as a function so nothing has to reach into the ownership state above.
- * It answers for THIS browser: the poller is attached, so files are being
- * written. A job running with no poller attached here (another device, cleared
- * storage) is a different question, and /api/jobs/active is what answers it.
+ * It is true while a job is watched and also while the answer isn't known yet,
+ * because "couldn't find out" must never read as "safe to start more work".
  * @returns {boolean}
  */
 function _embedJobActive() {
-    return _embedPollJobId !== null;
+    return _embedPollJobId !== null || _embedSyncState !== EMBED_STATE_TERMINAL;
 }
 
 async function _pollEmbedStatus(jobId, total) {
@@ -891,16 +1047,17 @@ async function _pollEmbedStatus(jobId, total) {
             + `by /api/jobs/active`);
     }
     _embedPollJobId = jobId;
+    _embedSyncState = EMBED_STATE_CONNECTED;
     const gen = ++_embedPollGen;
     // True once another call has claimed ownership — this loop must then stop
     // and, critically, must not clear shared state it no longer owns.
     const stale = () => gen !== _embedPollGen;
-    // Tolerate transient connection failures (e.g. the server restarting
-    // mid-embed → ERR_CONNECTION_REFUSED). The backend persists the job
-    // durably, so once it's back the next poll re-attaches. Only give up after
-    // several consecutive failures so a brief hiccup doesn't silently abort.
-    const MAX_NET_FAILS = 8;  // ~16 s of unreachable server before giving up
+    // Failing to reach the server says nothing about the job, which may well be
+    // running. So there is no limit here: the handle stays and the retries back
+    // off. Only a confirmed end or a confirmed absence stops this loop.
     let netFails = 0;
+    let pollTimer = null;
+    let pollInFlight = false;
     let slowNotified = false;  // one-time "still embedding" notice on escalation
     // F2: consecutive polls whose payload was byte-identical to the previous
     // one. Reset to 0 by any observable change, so the fast window only closes
@@ -917,21 +1074,42 @@ async function _pollEmbedStatus(jobId, total) {
     // the single-request path has no earlier moment to do it.
     _saveEmbedJob(jobId, total);
 
+    _embedPollWake = () => {
+        if (pollInFlight) return;
+        clearTimeout(pollTimer);
+        netFails = 0;
+        tick();
+    };
+
     async function tick() {
         if (stale()) return;
+        pollInFlight = true;
         try {
             const res = await fetch(`/api/embed-status/${encodeURIComponent(jobId)}`);
             // Each await is a window in which another job can claim ownership,
             // so re-check after every one rather than only on entry.
             if (stale()) return;
-            if (!res.ok) {
-                // 404 = job expired or invalid; stop silently
+            // An id the server can't accept will never become valid.
+            if (res.status === EMBED_STATUS_INVALID_ID) {
                 _finishEmbedPolling(null, gen);
                 return;
             }
-            netFails = 0;  // reachable again — reset the failure streak
+            if (res.status === EMBED_STATUS_NOT_FOUND) {
+                // A proxy can say 404 too, so the server's own list decides.
+                const jobs = await _fetchActiveJobs();
+                if (stale()) return;
+                if (jobs !== null && !jobs.some(listed => listed.job_id === jobId)) {
+                    _finishEmbedPolling(null, gen);
+                    return;
+                }
+                throw new Error('job status unavailable');
+            }
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
             const job = await res.json();
             if (stale()) return;
+            if (typeof job.done !== 'number') throw new Error('not a job status');
+            netFails = 0;  // reachable again — reset the failure streak
+            _embedSyncState = EMBED_STATE_CONNECTED;
             // F2: did anything the user can see actually move since last poll?
             const sig = _embedProgressSig(job);
             quietPolls = (sig === lastSig) ? quietPolls + 1 : 0;
@@ -969,22 +1147,18 @@ async function _pollEmbedStatus(jobId, total) {
                     slowNotified = true;
                     showStatus(t('embed.long_running'), 'info');
                 }
-                setTimeout(tick, slow ? EMBED_POLL_SLOW_MS : EMBED_POLL_INTERVAL_MS);
+                pollTimer = setTimeout(tick, slow ? EMBED_POLL_SLOW_MS : EMBED_POLL_INTERVAL_MS);
             }
         } catch {
-            // Transient network error (server restarting / momentarily
-            // unreachable). Keep retrying up to MAX_NET_FAILS so a brief outage
-            // doesn't abandon a still-running, durably-persisted job. Retries
-            // stay at the FAST interval even in slow mode — re-attaching
-            // quickly matters more than politeness when the server just came back.
+            // The server is unreachable or answered with an error: the job's state
+            // is simply unknown right now, and a refocus or reconnect retries at once.
             netFails++;
             if (stale()) return;
-            if (netFails >= MAX_NET_FAILS) {
-                _finishEmbedPolling(null, gen);
-            } else {
-                _setEmbedBanner(t('embed.reconnecting'));
-                setTimeout(tick, EMBED_POLL_INTERVAL_MS);
-            }
+            _embedSyncState = EMBED_STATE_DISCONNECTED;
+            _setEmbedBanner(t('embed.reconnecting'));
+            pollTimer = setTimeout(tick, _embedRetryDelay(netFails));
+        } finally {
+            pollInFlight = false;
         }
     }
 
@@ -1013,7 +1187,11 @@ function _finishEmbedPolling(warnings, gen) {
     // treat that as "owner" so the old behaviour is preserved rather than
     // silently skipping the teardown.
     if (gen !== undefined && gen !== _embedPollGen) return;
+    const finishedJobId = _embedPollJobId;
     _embedPollJobId = null;   // nothing owns the UI now; a later call may claim it
+    _embedPollWake = null;
+    // Not "terminal": this job ending says nothing about any other job yet.
+    _embedSyncState = EMBED_STATE_DISCOVERING;
 
     // F6: polling stops here — this is the LAST chance to repaint. Force one
     // final render marked complete so no row is left spinning, including on the
@@ -1026,9 +1204,9 @@ function _finishEmbedPolling(warnings, gen) {
     _clearEmbedBanner();
     statusBar.classList.add('hidden');
     progressFill.style.width = '0%';
-    // R2: job is terminal — drop the resume handle so a later refresh won't
-    // re-attach to a finished job.
-    try { localStorage.removeItem(EMBED_JOB_KEY); } catch {}
+    // R2: job is terminal — drop its resume handle so a later refresh won't
+    // re-attach to a finished job. Handles for other jobs stay.
+    _forgetEmbedJob(finishedJobId);
 
     // Surface unmatched files at the top so user sees them without scrolling
     _showUnmatchedPanel();
@@ -1038,6 +1216,9 @@ function _finishEmbedPolling(warnings, gen) {
     // until the user reloaded the page — which is exactly the "the app forgot
     // what it was doing" behaviour this work exists to remove.
     if (typeof _showResumeBanner === 'function') _showResumeBanner();
+
+    // This display belonged to one job. Others may still be running.
+    if (typeof _discoverEmbedJobs === 'function') _discoverEmbedJobs();
 
     if (!warnings || warnings.length === 0) return;
 
@@ -1079,9 +1260,10 @@ function displayRenameResults(results) {
     head.appendChild(title);
     const sum = document.createElement('span');
     sum.className = 'rr-sum';
-    sum.textContent = [`✓ ${ok}`, skipped ? `⏭ ${skipped}` : '', failed ? `✕ ${failed}` : '']
+    const partial = results.filter(r => r.success && (r.companions || []).some(c => !c.success)).length;
+    sum.textContent = [`✓ ${ok}`, partial ? `⚠ ${partial}` : '', skipped ? `⏭ ${skipped}` : '', failed ? `✕ ${failed}` : '']
         .filter(Boolean).join(' · ');
-    sum.classList.toggle('has-fail', failed > 0);
+    sum.classList.toggle('has-fail', failed > 0 || partial > 0);
     head.appendChild(sum);
     panel.appendChild(head);
 
@@ -1114,8 +1296,14 @@ function displayRenameResults(results) {
         row.appendChild(paths);
         // One muted detail slot, priority: error > skip reason > embed warning
         // > companions — same right-aligned treatment as the queue's details.
+        const failedCompanions = (result.companions || []).filter(c => !c.success);
         const detailText = result.error ? result.error
             : skip ? t('rename.skipped_exists')
+            : failedCompanions.length ? `⚠ ${t('rename.companions_failed', {
+                n: failedCompanions.length,
+                name: base(failedCompanions[0].old_path),
+                reason: failedCompanions[0].error || '',
+            })}`
             : result.embed_warning ? `⚠ ${result.embed_warning}`
             : result.companions_moved ? t('rename.companions_moved', { n: result.companions_moved })
             : '';

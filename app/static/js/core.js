@@ -1,3 +1,6 @@
+const INTERRUPTED_NAMES_SHOWN = 3;
+const INTERRUPTED_TOAST_MS = 20000;
+
 /* Adult Media Manager - Frontend Logic */
 
 // ─── Shell mode ───────────────────────────────────────────────────────────────
@@ -6,6 +9,81 @@
 // keeps the inset floating-panel look — there the browser chrome is not ours.
 // Applied at script load (before first paint) to avoid a layout flash.
 if (window.electronAPI?.isElectron) document.documentElement.classList.add('is-native');
+
+// ─── Access token prompt ──────────────────────────────────────────────────────
+// When the server has AMM_API_TOKEN set, the first API call gets 401. Ask once,
+// exchange the token for an HttpOnly cookie (page code never keeps it), then retry
+// whatever was refused, including everything that arrived while the prompt was up.
+const _API_PREFIX = '/api/';
+const _SESSION_ROUTE = '/api/session';
+const _HTTP_UNAUTHORIZED = 401;
+const _serverFetch = window.fetch.bind(window);
+let _pendingAccessPrompt = null;
+
+function _askForAccessToken() {
+    if (_pendingAccessPrompt) return _pendingAccessPrompt;
+    _pendingAccessPrompt = new Promise((resolve) => {
+        const dialog = document.createElement('dialog');
+        dialog.className = 'access-dialog glass-panel';
+        const form = document.createElement('form');
+        const title = document.createElement('h3');
+        title.textContent = t('auth.title');
+        const hint = document.createElement('p');
+        hint.textContent = t('auth.hint');
+        const input = document.createElement('input');
+        input.type = 'password';
+        input.className = 'glass-input';
+        input.autocomplete = 'current-password';
+        input.required = true;
+        const error = document.createElement('p');
+        error.className = 'access-error';
+        error.setAttribute('role', 'alert');
+        const submit = document.createElement('button');
+        submit.type = 'submit';
+        submit.className = 'btn btn-primary';
+        submit.textContent = t('auth.submit');
+        form.append(title, hint, input, error, submit);
+        dialog.append(form);
+        // The app is unusable until this is answered, so Esc must not dismiss it.
+        dialog.addEventListener('cancel', (event) => event.preventDefault());
+        form.addEventListener('submit', async (event) => {
+            event.preventDefault();
+            submit.disabled = true;
+            error.textContent = '';
+            try {
+                const response = await _serverFetch(_SESSION_ROUTE, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ token: input.value }),
+                });
+                if (response.ok) {
+                    dialog.close();
+                    dialog.remove();
+                    _pendingAccessPrompt = null;
+                    resolve();
+                    return;
+                }
+                error.textContent = t('auth.wrong');
+            } catch (failure) {
+                error.textContent = failure.message;
+            }
+            submit.disabled = false;
+            input.select();
+        });
+        document.body.append(dialog);
+        dialog.showModal();
+    });
+    return _pendingAccessPrompt;
+}
+
+window.fetch = async (input, init) => {
+    const response = await _serverFetch(input, init);
+    const isProtectedCall = typeof input === 'string'
+        && input.startsWith(_API_PREFIX) && input !== _SESSION_ROUTE;
+    if (response.status !== _HTTP_UNAUTHORIZED || !isProtectedCall) return response;
+    await _askForAccessToken();
+    return _serverFetch(input, init);
+};
 
 // ─── Custom confirm modal (replaces blocking window.confirm) ─────────────────
 function showConfirmModal(message, onConfirm) {
@@ -53,16 +131,35 @@ function t(key, vars) {
 let _i18nReadyResolve;
 const _i18nReady = new Promise((resolve) => { _i18nReadyResolve = resolve; });
 
-async function loadI18n() {
-    const saved = localStorage.getItem('amm_locale') || 'en';
+// Why a provider lookup failed (F15, R18), as the match rows and the editor both say it.
+// An unknown kind reads as "internal", so a future one never shows a raw key.
+const LOOKUP_ERROR_KINDS = ['auth', 'rate_limit', 'rejected', 'network', 'internal'];
+const LOOKUP_ERROR_FALLBACK = 'internal';
+
+function lookupErrorMessage(code) {
+    return t(`match.lookup_error_${LOOKUP_ERROR_KINDS.includes(code) ? code : LOOKUP_ERROR_FALLBACK}`);
+}
+
+const _I18N_FALLBACK_LOCALE = 'en';
+let _i18nFallback = null;   // English, loaded once: fills any key a locale lacks
+
+async function _fetchLocale(locale) {
     try {
-        const res = await fetch(`/static/locales/${saved}.json`);
-        if (res.ok) {
-            _i18n = await res.json();
-        }
+        const res = await fetch(`/static/locales/${encodeURIComponent(locale)}.json`);
+        return res.ok ? await res.json() : null;
     } catch (_) {
-        // silently fall through to English key names
+        return null;   // offline or blocked: the caller falls back to English
     }
+}
+
+/** English underneath, the chosen language on top: a missing or unloadable
+ *  language shows English, never raw keys. <html lang> says which one shows. */
+async function loadI18n() {
+    const saved = localStorage.getItem('amm_locale') || _I18N_FALLBACK_LOCALE;
+    if (!_i18nFallback) _i18nFallback = (await _fetchLocale(_I18N_FALLBACK_LOCALE)) || {};
+    const chosen = saved === _I18N_FALLBACK_LOCALE ? null : await _fetchLocale(saved);
+    _i18n = { ..._i18nFallback, ...(chosen || {}) };
+    document.documentElement.lang = chosen ? saved : _I18N_FALLBACK_LOCALE;
     _i18nReadyResolve();
 }
 
@@ -457,6 +554,40 @@ function _renderWindowed(container, items, buildNode, cap, onExpand) {
     container.appendChild(btn);
 }
 
+// Streamed scan and match results are redrawn at most this often (F27): soon
+// enough to read the first result while the rest arrive, rarely enough that a
+// 10,000-file stream costs a few dozen bounded redraws, not 10,000.
+const STREAM_RENDER_INTERVAL_MS = 400;
+
+/** `request()` runs `render` once within STREAM_RENDER_INTERVAL_MS, however
+ *  many times it is asked; `cancel()` drops a pending run. */
+function _throttledRender(render) {
+    let timer = null;
+    return {
+        request() {
+            if (timer) return;
+            timer = setTimeout(() => { timer = null; render(); }, STREAM_RENDER_INTERVAL_MS);
+        },
+        cancel() { clearTimeout(timer); timer = null; },
+    };
+}
+
+/** How to find the focused results control again after a redraw: null when
+ *  focus is elsewhere, undefined when it is on something with no stable name. */
+function _resultsFocusKey() {
+    const focused = document.activeElement;
+    if (!focused || focused === document.body || !resultsContainer.contains(focused)) return null;
+    if (focused.id) return `#${CSS.escape(focused.id)}`;
+    if (focused.dataset.index !== undefined && focused.classList.length) {
+        return `.${CSS.escape(focused.classList[0])}[data-index="${CSS.escape(focused.dataset.index)}"]`;
+    }
+    return undefined;
+}
+
+function _restoreResultsFocus(key) {
+    if (key) resultsContainer.querySelector(key)?.focus({ preventScroll: true });
+}
+
 function resetToHome() {
     // Abort any in-flight scan stream and restore the Scan/Stop buttons.
     if (typeof _scanEventSource !== 'undefined' && _scanEventSource) {
@@ -466,6 +597,11 @@ function resetToHome() {
         if (typeof _scanResolve !== 'undefined' && _scanResolve) { _scanResolve(); _scanResolve = null; }
     }
     if (typeof _setScanRunning === 'function') _setScanRunning(false);
+    // A redraw still pending would paint the old results back over the reset.
+    if (typeof _scanLiveRender !== 'undefined') _scanLiveRender.cancel();
+    if (typeof _matchLiveRender !== 'undefined') _matchLiveRender.cancel();
+    // The saved workspace stays saved; the cleared screen just stops saving into it.
+    if (typeof _reviewDetach === 'function') _reviewDetach();
 
     // Clear in-memory state
     scannedFiles = [];
@@ -613,13 +749,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     });
 
     // Manual edit modal
-    document.getElementById('manual-edit-close').addEventListener('click', () => {
-        manualEditModal.classList.add('hidden');
-    });
-    
-    document.getElementById('manual-edit-cancel').addEventListener('click', () => {
-        manualEditModal.classList.add('hidden');
-    });
+    document.getElementById('manual-edit-close').addEventListener('click', closeManualEditor);
+    document.getElementById('manual-edit-cancel').addEventListener('click', closeManualEditor);
     
     document.getElementById('manual-edit-save').addEventListener('click', saveManualMetadata);
     // Live-validate the release date as the user changes it.
@@ -683,27 +814,21 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
     });
 
-    // R2 — Resume embed progress FIRST: if a metadata-embedding job was running
-    // when the page was refreshed (or the server restarted), re-attach to it.
-    // The backend persists job state, so polling resumes the banner/progress; a
-    // finished or interrupted job ends immediately, and an expired one (404)
-    // clears silently.
-    //
-    // Order matters, and it used to be the other way round. The resume banner
-    // below offers to re-submit the rename queue, and it was built BEFORE this
-    // ran — so it appeared over a live job and offered a button that started a
-    // SECOND batch on top of the one still writing files. Re-attaching first
-    // means _embedJobActive() already knows the truth by the time the banner
-    // decides what to offer.
-    let savedEmbed = null;
-    try { savedEmbed = JSON.parse(localStorage.getItem(EMBED_JOB_KEY)); } catch {}
-    if (savedEmbed && savedEmbed.jobId) {
-        _pollEmbedStatus(savedEmbed.jobId, savedEmbed.total || 0);
-    }
+    // R2 — find running work FIRST: the server is asked, so a private window, a
+    // second device or cleared storage still lands on the live job. The Resume
+    // banner below stays disabled until the answer is in, because it re-submits
+    // the rename queue and must never start a second batch over one still writing.
+    window.addEventListener('online', _embedRefresh);
+    window.addEventListener('focus', _embedRefresh);
+    document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') _embedRefresh();
+    });
+    _discoverEmbedJobs();
 
     // §4.4 — Resume banner: if a rename was interrupted (page refresh / crash)
     // show a dismissible notification so the user knows work was in progress.
     _showResumeBanner();
+    _reportInterruptedOperations();
 });
 
 /**
@@ -719,6 +844,31 @@ document.addEventListener('DOMContentLoaded', async () => {
  * would leave the user with no idea the queue still exists — the offer is shown
  * disabled and says what it is waiting for.
  */
+async function _reportInterruptedOperations() {
+    const res = await fetch('/api/operations/interrupted').catch(() => null);
+    if (!res || !res.ok) return;
+    const { operations } = await res.json();
+    if (!operations.length) return;
+
+    const counts = { completed: 0, pending: 0, metadata_pending: 0, uncertain: 0 };
+    const uncertain = [];
+    for (const operation of operations) {
+        for (const item of operation.items) {
+            counts[item.outcome] += 1;
+            if (item.outcome === 'uncertain') uncertain.push(item.target || item.source);
+        }
+    }
+    const summary = t('operations.interrupted_body', {
+        completed: counts.completed,
+        pending: counts.pending + counts.metadata_pending,
+        uncertain: counts.uncertain,
+    });
+    const named = uncertain.slice(0, INTERRUPTED_NAMES_SHOWN).join(', ');
+    showToast(t('operations.interrupted_title'), named ? `${summary} ${named}` : summary,
+              'error', INTERRUPTED_TOAST_MS);
+    await fetch('/api/operations/interrupted/acknowledge', { method: 'POST' }).catch(() => null);
+}
+
 function _showResumeBanner() {
     document.getElementById('resume-banner')?.remove();
 
@@ -746,9 +896,8 @@ function _showResumeBanner() {
     const btnRow = document.createElement('div');
     btnRow.style.cssText = 'display:flex;gap:.5rem';
 
-    // Live embed => resuming would start a second batch over files already
-    // being written. Ask the poller rather than assuming: after a refresh it
-    // has already re-attached by the time this runs.
+    // Live embed => resuming would start a second batch over files already being
+    // written. An unanswered check counts too. Discovery redraws this when it ends.
     const busy = typeof _embedJobActive === 'function' && _embedJobActive();
 
     const btnResume = document.createElement('button');
@@ -759,19 +908,22 @@ function _showResumeBanner() {
     if (busy) {
         btnResume.style.opacity = '.5';
         btnResume.style.cursor = 'not-allowed';
-        btnResume.title = t('resume.waiting_for_job');
+        const reason = t(_embedPollJobId ? 'resume.waiting_for_job' : 'resume.checking_jobs');
+        btnResume.title = reason;
         const wait = document.createElement('p');
         wait.style.cssText = 'margin:.6rem 0 0;font-size:.78rem;opacity:.85';
-        wait.textContent = t('resume.waiting_for_job');
+        wait.textContent = reason;
         banner.appendChild(wait);
     }
-    btnResume.addEventListener('click', () => {
+    btnResume.addEventListener('click', async () => {
         // Re-checked at click time, not only at build time: a job can start
         // after this banner was drawn (a manual save, another tab), and the
         // disabled attribute alone is a UI state, not a guarantee.
+        btnResume.disabled = true;
+        await _discoverEmbedJobs();
         if (typeof _embedJobActive === 'function' && _embedJobActive()) return;
         banner.remove();
-        _doRename(savedQueue.operations, savedQueue.actionType, savedQueue.embedMode || 'embed');
+        _doRename(savedQueue.operations, savedQueue.actionType, savedQueue.embedMode || 'embed', savedQueue.batchId);
     });
 
     const btnDiscard = document.createElement('button');
@@ -933,6 +1085,7 @@ async function openSettingsModal() {
 
     // Software update card fills in asynchronously — never blocks the modal.
     refreshUpdateInfo().then(renderUpdateCard);
+    refreshBackups();
 
     // Fetch current status from the server
     try {
@@ -956,6 +1109,10 @@ async function openSettingsModal() {
                 const note = document.getElementById('settings-embed-concurrency-env');
                 if (note) note.hidden = !pinned;
             }
+            document.querySelectorAll('.provider-limits select').forEach(select => {
+                const limit = (data.provider_concurrency || {})[select.dataset.provider];
+                if (limit) select.value = String(limit);
+            });
             const fpCb = document.getElementById('settings-contribute-fp');
             if (fpCb) fpCb.checked = data.contribute_fingerprints === true;
             const clearCb = document.getElementById('settings-clear-metadata');
@@ -977,7 +1134,7 @@ async function openSettingsModal() {
    the Electron main process owns asset selection, sha256 verification and
    what a restart actually does. */
 let updInfo = null;       // last /api/version payload
-let updPhase = 'idle';    // idle | downloading | ready | manual | installing | done | error
+let updPhase = 'idle';    // idle | downloading | ready | manual | unverifiable | installing | done | error
 let updResult = null;     // downloadUpdate() result ({name, pkgType, …})
 let updError = '';
 let updNote = '';         // transient note (e.g. cancelled authorization)
@@ -1150,6 +1307,13 @@ function renderUpdateCard() {
                 <div class="up-muted">${escapeHtml(t('update.manual_saved', { name: r.name || '' }))}</div>
                 <div class="up-tiny">${escapeHtml(t('update.manual_install_with'))} <code>${escapeHtml(hint)}</code></div>
             </div>`;
+    } else if (updPhase === 'unverifiable') {
+        html = `
+            <div class="update-card">
+                <h4>${escapeHtml(t('update.unverifiable_title', { version: 'v' + upd.latest }))}</h4>
+                <div class="up-muted">${escapeHtml(t('update.unverifiable_sub'))}</div>
+                <div class="up-tiny"><a href="${escapeHtml(relUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(t('update.releases_link'))}</a></div>
+            </div>`;
     } else if (updPhase === 'error') {
         html = `
             <div class="update-card error">
@@ -1202,6 +1366,7 @@ async function updDownload() {
     updResult = r;
     if (r && r.ok && r.canInstall && updCanInstall()) updPhase = 'ready';
     else if (r && r.ok) updPhase = 'manual';       // no pkexec — verified file revealed
+    else if (r && r.unverifiable) updPhase = 'unverifiable';
     else { updPhase = 'error'; updError = t('update.download_failed') + ': ' + ((r && r.error) || 'unknown error'); }
     renderUpdateCard();
 }
@@ -1326,6 +1491,8 @@ async function saveSettings() {
                 // not saving one.
                 ...(concSel && !concSel.disabled
                     ? { embed_concurrency: parseInt(concSel.value, 10) } : {}),
+                provider_concurrency: Object.fromEntries([...document.querySelectorAll('.provider-limits select')]
+                    .map(select => [select.dataset.provider, parseInt(select.value, 10)])),
                 // Explicit true/false — the server treats null as "keep".
                 clear_metadata:
                     document.getElementById('settings-clear-metadata')?.checked === true,
@@ -1711,7 +1878,7 @@ async function nativePick(mode) {
     try {
         paths = await window.electronAPI.pickPaths(mode);
     } catch (err) {
-        showStatus((t('error.browse_failed') || 'Picker failed') + ': ' + err.message, 'error');
+        showStatus(t('error.browse_failed', { message: err.message }), 'error');
         return;
     }
     if (!Array.isArray(paths) || paths.length === 0) return;   // cancelled / empty

@@ -1,0 +1,22 @@
+{
+  "_comment": "Every setting the backend reads from its environment, and which launchers pass it on. Docker Compose passes the 'compose' ones from .env; the desktop app passes the 'native' ones from the environment it was started in. Secrets are passed but never printed. Kept in step with the code, docker-compose.yml, .env.example and README.md by tests/test_config_contract.py.",
+  "options": [
+    {"name": "TPDB_API_KEY",              "default": "",         "secret": true,  "compose": true,  "native": true},
+    {"name": "STASHDB_API_KEY",           "default": "",         "secret": true,  "compose": true,  "native": true},
+    {"name": "AMM_API_TOKEN",             "default": "",         "secret": true,  "compose": true,  "native": false},
+    {"name": "AMM_ALLOWED_HOSTS",         "default": "",         "secret": false, "compose": true,  "native": false},
+    {"name": "AMM_EXTRA_ROOTS",           "default": "",         "secret": false, "compose": true,  "native": false},
+    {"name": "AMM_ARTWORK_ALLOWED_HOSTS", "default": "",         "secret": false, "compose": true,  "native": true},
+    {"name": "AMM_UPDATE_CHECK",          "default": "1",        "secret": false, "compose": true,  "native": true},
+    {"name": "AMM_FETCH_POSTERS",         "default": "1",        "secret": false, "compose": true,  "native": true},
+    {"name": "AMM_SCAN_PROBE_DURATION",   "default": "1",        "secret": false, "compose": true,  "native": true},
+    {"name": "AMM_SCAN_WORKERS",          "default": "8",        "secret": false, "compose": true,  "native": true},
+    {"name": "AMM_SCAN_PHASH",            "default": "0",        "secret": false, "compose": true,  "native": true},
+    {"name": "AMM_PHASH_ALGO",            "default": "sprite",   "secret": false, "compose": true,  "native": true},
+    {"name": "AMM_MATCH_CACHE_MAX",       "default": "50000",    "secret": false, "compose": true,  "native": true},
+    {"name": "AMM_HISTORY_MAX",           "default": "10000",    "secret": false, "compose": true,  "native": true},
+    {"name": "AMM_EMBED_CONCURRENCY",     "default": "3",        "secret": false, "compose": true,  "native": true},
+    {"name": "AMM_EMBED_STAGING",         "default": "",         "secret": false, "compose": true,  "native": true},
+    {"name": "AMM_DATE_TOLERANCE_DAYS",   "default": "7",        "secret": false, "compose": true,  "native": true}
+  ]
+}

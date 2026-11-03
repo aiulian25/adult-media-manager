@@ -2,13 +2,20 @@
 File renamer - handles move, copy, hardlink, symlink operations.
 """
 
-import shutil
+import errno
+import os
 from pathlib import Path
 from enum import Enum
 from dataclasses import dataclass, field
 from typing import Optional
 
 from app.core.detector import SUBTITLE_EXTENSIONS
+from app.core.dedupe import FileIdentity
+from app.core.file_commit import atomic_copy, commit_without_overwrite, move_across_filesystems
+from app.core.operations import file_identity
+from app.core.path_policy import FORBIDDEN_MESSAGE
+
+SOURCE_CHANGED_MESSAGE = "The source file changed before it could be moved."
 
 
 # Non-subtitle sidecar files that belong to a video and should travel with it on
@@ -43,21 +50,12 @@ class RenameResult:
     # video with the same action. Empty for non-video renames or when there are
     # no companions. Populated by execute_rename_with_companions.
     companions: list["RenameResult"] = field(default_factory=list)
-
-
-def _copy_file(src: str, dst: str) -> None:
-    """Copy file data only, ignoring metadata/permission errors (NAS-safe)."""
-    try:
-        shutil.copy2(src, dst)
-    except OSError:
-        try:
-            # copy2 failed (e.g. NAS rejects copystat/chmod) — try copy which
-            # skips timestamps but still sets permissions.
-            shutil.copy(src, dst)
-        except OSError:
-            # copy also failed (NAS rejects chmod) — use copyfile which
-            # transfers only raw file data with no metadata operations at all.
-            shutil.copyfile(src, dst)
+    # True when the file was already at its destination, so nothing was created
+    # or moved and history has nothing that could ever be undone.
+    no_op: bool = False
+    # The object this operation left at new_path: the receipt a later Revert
+    # checks. None when nothing was created, or it could not be read back.
+    result_identity: Optional[FileIdentity] = None
 
 
 def resolve_collision(
@@ -101,10 +99,19 @@ def resolve_collision(
     return None, "no_free_suffix", False
 
 
+def read_result_identity(path: Path) -> Optional[FileIdentity]:
+    try:
+        return FileIdentity.of(os.lstat(path))
+    except OSError:
+        return None
+
+
 def execute_rename(
     old_path: Path,
     new_path: Path,
     action: RenameAction,
+    is_allowed=None,
+    expected_source: Optional[dict] = None,
 ) -> RenameResult:
     """
     Execute a rename operation.
@@ -113,10 +120,23 @@ def execute_rename(
         old_path: Original file path
         new_path: New file path
         action: Type of operation
+        is_allowed: Optional ``Callable[[Path], bool]``. Checked here, immediately
+            before the operation, so a symlink swapped in after the route's own
+            check is still refused. Injected to keep this module free of the
+            deployment-specific allowlist.
         
     Returns:
         RenameResult with operation status
     """
+    if is_allowed is not None and not (is_allowed(old_path) and is_allowed(new_path)):
+        return RenameResult(
+            success=False,
+            old_path=old_path,
+            new_path=None,
+            action=action,
+            error=FORBIDDEN_MESSAGE,
+        )
+
     # Validate old path exists
     if not old_path.exists():
         return RenameResult(
@@ -136,6 +156,7 @@ def execute_rename(
             old_path=old_path,
             new_path=new_path,
             action=action,
+            no_op=True,
         )
 
     # Test mode - don't actually perform operation
@@ -172,20 +193,33 @@ def execute_rename(
                 error=f"Destination path is an existing directory: {new_path}",
             )
 
+        def source_is_current() -> bool:
+            return expected_source is None or file_identity(old_path) == expected_source
+
+        if not source_is_current():
+            return RenameResult(
+                success=False,
+                old_path=old_path,
+                new_path=new_path,
+                action=action,
+                error=SOURCE_CHANGED_MESSAGE,
+            )
+
         # Perform the operation
         if action == RenameAction.MOVE:
             # Use Path.rename (os.rename) which always renames to the exact
             # destination path without directory semantics.  Fall back to
-            # copy-then-delete when the source and destination are on
-            # different filesystems (OSError / EXDEV).
+            # copy-then-delete ONLY across filesystems: any other rename error
+            # (permissions, I/O) would fail the same way or worse on a copy.
             try:
-                old_path.rename(new_path)
-            except OSError:
-                _copy_file(str(old_path), str(new_path))
-                old_path.unlink()
+                commit_without_overwrite(old_path, new_path)
+            except OSError as rename_error:
+                if rename_error.errno != errno.EXDEV:
+                    raise
+                move_across_filesystems(old_path, new_path, source_is_current)
 
         elif action == RenameAction.COPY:
-            _copy_file(str(old_path), str(new_path))
+            atomic_copy(old_path, new_path)
         
         elif action == RenameAction.HARDLINK:
             new_path.hardlink_to(old_path)
@@ -207,6 +241,7 @@ def execute_rename(
             old_path=old_path,
             new_path=new_path,
             action=action,
+            result_identity=read_result_identity(new_path),
         )
         
     except Exception as e:
@@ -258,10 +293,24 @@ def find_companions(video_path: Path) -> list[Path]:
     return out
 
 
+def plan_companions(old_path: Path, new_path: Path) -> list[tuple[Path, Path]]:
+    """Each companion of ``old_path`` and where it goes when the video moves."""
+    plan = []
+    for comp in find_companions(old_path):
+        # comp.name is guaranteed to start with the old stem (see find_companions),
+        # so the remainder is the part to keep verbatim after swapping the stem.
+        remainder = comp.name[len(old_path.stem):]
+        plan.append((comp, new_path.with_name(new_path.stem + remainder)))
+    return plan
+
+
 def execute_rename_with_companions(
     old_path: Path,
     new_path: Path,
     action: RenameAction,
+    is_allowed=None,
+    expected_source: Optional[dict] = None,
+    companions: Optional[list[tuple[Path, Path]]] = None,
 ) -> RenameResult:
     """Rename a video AND co-locate its companion sidecars with the same action.
 
@@ -277,23 +326,15 @@ def execute_rename_with_companions(
     target already exists) is recorded on ``primary.companions`` but never fails the
     primary. Returns the primary result with companion results attached.
     """
-    primary = execute_rename(old_path, new_path, action)
+    primary = execute_rename(old_path, new_path, action, is_allowed, expected_source)
 
-    if (
-        not primary.success
-        or action == RenameAction.TEST
-        or old_path.resolve() == new_path.resolve()
-    ):
+    # primary.no_op, not a resolved-path comparison: a symlink the rename just created
+    # resolves to its source, and its companions still have to follow it.
+    if not primary.success or action == RenameAction.TEST or primary.no_op:
         return primary
 
-    old_stem = old_path.stem
-    new_stem = new_path.stem
-    for comp in find_companions(old_path):
-        # comp.name is guaranteed to start with old_stem (see find_companions), so
-        # the remainder is the part to keep verbatim after swapping the stem.
-        remainder = comp.name[len(old_stem):]
-        comp_new = new_path.with_name(new_stem + remainder)
-        primary.companions.append(execute_rename(comp, comp_new, action))
+    for comp, comp_new in companions if companions is not None else plan_companions(old_path, new_path):
+        primary.companions.append(execute_rename(comp, comp_new, action, is_allowed))
 
     return primary
 

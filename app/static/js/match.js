@@ -11,7 +11,16 @@ let _matchEventSource = null;   // active SSE handle, or null when idle
 let _matchInProgress  = false;  // true between start and done/error/cancel
 let _matchStopped     = false;  // true when the user pressed Cancel
 let _matchResolve     = null;   // resolves the matchFiles() promise on cancel
-let _matchOrdered     = null;   // result slots, lifted so Cancel can show partials
+// Results become cards while the run goes on (F27). They join matchedResults in
+// arrival order at each redraw, so a card keeps its place and index while the
+// reader works on it; the run's input order is restored once, when it ends.
+const MATCH_ORDER = Symbol('matchOrder');   // position in the run's input
+let _matchArrivals = [];                    // received, not yet shown
+let _matchListExpanded = false;             // "Show all" clicked during this run
+let _matchTotal = 0;                        // files this run was asked to match
+const PROVIDER_STATUS_POLL_MS = 2000;
+let _providerStatusTimer = null;
+const _matchLiveRender = _throttledRender(_renderLiveMatches);
 
 // Dispatch the Match button click: start a match, or cancel the running one. The
 // single button carries both functions (start ⇄ cancel); wired in core.js.
@@ -25,6 +34,9 @@ function onMatchClick() {
 // still localises the label correctly.
 function _setMatchRunning(running) {
     _matchInProgress = running;
+    clearInterval(_providerStatusTimer);
+    _providerStatusTimer = running ? setInterval(refreshProviderStatus, PROVIDER_STATUS_POLL_MS) : null;
+    if (!running) refreshProviderStatus();
     if (!btnMatch) return;
     if (running) {
         btnMatch.dataset.i18n = 'nav.cancel_match';
@@ -50,18 +62,59 @@ function cancelMatch() {
     if (_matchResolve) { _matchResolve(); _matchResolve = null; }
 }
 
-// Publish whatever is in the ordered slots after a Cancel and restore the button.
-// The normal "done" path finalises inline (it has the server's matched/total
-// counts); this handles only the cancelled case so partial work isn't discarded.
+/** Move received results into matchedResults; matched ones start selected. */
+function _takeMatchArrivals() {
+    const arrived = _matchArrivals;
+    _matchArrivals = [];
+    arrived.forEach(result => {
+        if (result.match) selectedMatchIndices.add(matchedResults.length);
+        matchedResults.push(result);
+    });
+    return arrived.length;
+}
+
+/** A redraw while matching runs: new cards appear, and the reader's selection,
+ *  edits, open alternatives and focus stay as they were. Postponed while focus
+ *  is on a control it could not find again. */
+function _renderLiveMatches() {
+    const focus = _resultsFocusKey();
+    if (focus === undefined) { _matchLiveRender.request(); return; }
+    if (!_takeMatchArrivals()) return;
+    const openAlternatives = [...resultsContainer.querySelectorAll('[data-alts]:not([hidden])')]
+        .map(panel => panel.closest('[id^="match-item-"]')?.id).filter(Boolean);
+    displayMatches(false);
+    openAlternatives.forEach(id => {
+        const panel = document.getElementById(id)?.querySelector('[data-alts]');
+        if (!panel) return;
+        if (!panel.childElementCount) _fillAlternatives(panel, parseInt(id.slice('match-item-'.length), 10));
+        panel.hidden = false;
+    });
+    _restoreResultsFocus(focus);
+}
+
+/** End of a run: everything received is in, listed in the run's input order,
+ *  and the selection follows its results to their new places. */
+function _settleMatches() {
+    _matchLiveRender.cancel();
+    _takeMatchArrivals();
+    const chosen = new Set([...selectedMatchIndices].map(i => matchedResults[i]));
+    const order = result => result[MATCH_ORDER] ?? Number.MAX_SAFE_INTEGER;
+    matchedResults = [...matchedResults].sort((a, b) => order(a) - order(b));
+    selectedMatchIndices = new Set(
+        matchedResults.map((result, i) => (chosen.has(result) ? i : null)).filter(i => i !== null));
+}
+
+// Publish what was received before a Cancel and restore the button. The normal
+// "done" path finalises inline (it has the server's matched/total counts); this
+// handles only the cancelled case so partial work isn't discarded.
 function _finishMatch(stopped) {
-    const ordered = _matchOrdered || [];
-    matchedResults = ordered.filter(Boolean);
+    _settleMatches();
     _setMatchRunning(false);
     if (stopped) {
         const matched = matchedResults.filter(m => m.match).length;
         progressFill.style.width = '0%';
-        showStatus(t('status.match_stopped', { matched, total: ordered.length }), 'info');
-        displayMatches();
+        showStatus(t('status.match_stopped', { matched, total: _matchTotal }), 'info');
+        displayMatches(false);
         btnRename.disabled = matched === 0;
         setTimeout(() => {
             statusBar.classList.add('hidden');
@@ -87,11 +140,14 @@ async function matchFiles() {
     progressFill.style.width = '0%';
     btnRename.disabled = true;
     _matchStopped = false;
+    _matchTotal = total;
 
-    // Ordered result slots across ALL chunks; each chunk writes at its base
-    // offset. Lifted to module scope so cancelMatch() can publish partials.
-    const ordered = new Array(total).fill(null);
-    _matchOrdered = ordered;
+    // A new run starts an empty list that fills as results arrive.
+    matchedResults = [];
+    selectedMatchIndices = new Set();
+    matchFilter = 'all';
+    _matchArrivals = [];
+    _matchListExpanded = false;
 
     const datasource = document.getElementById('datasource').value;
     // "Re-match" forces a fresh API query, ignoring the persistent cache (D3).
@@ -108,7 +164,7 @@ async function matchFiles() {
     for (let c = 0; c < chunks && !_matchStopped && !failed; c++) {
         const base = c * MATCH_CHUNK_SIZE;
         const chunkFiles = filesToMatch.slice(base, base + MATCH_CHUNK_SIZE);
-        const out = await _streamOneMatchSession(chunkFiles, base, ordered, {
+        const out = await _streamOneMatchSession(chunkFiles, base, {
             datasource, refresh, total, chunks, chunk: c + 1,
         });
         if (out.error) failed = true;
@@ -116,17 +172,17 @@ async function matchFiles() {
     }
 
     if (_matchStopped) return;      // cancelMatch → _finishMatch published partials
-    matchedResults = ordered.filter(Boolean);
+    _settleMatches();
     if (failed) {
         // Keep what completed instead of discarding finished chunks.
-        displayMatches();
+        displayMatches(false);
         _setMatchRunning(false);
         btnRename.disabled = matchedResults.filter(m => m.match).length === 0;
         return;
     }
     progressFill.style.width = '100%';
     showStatus(t('status.matched', { matched: matchedTotal, total }), 'success');
-    displayMatches();
+    displayMatches(false);
     _setMatchRunning(false);
     btnRename.disabled = matchedResults.filter(m => m.match).length === 0;
     setTimeout(() => {
@@ -135,11 +191,11 @@ async function matchFiles() {
     }, 2000);
 }
 
-// Run ONE match session (≤500 files) and stream its results into `ordered`
-// starting at `baseIndex`. Resolves {matched} on done, {matched: 0} on cancel,
+// Run ONE match session (≤500 files) and stream its results in as they arrive,
+// each tagged with its place in the run (`baseIndex` + its index in the session). Resolves {matched} on done, {matched: 0} on cancel,
 // {error: true} on failure (error already shown). Factored out of matchFiles
 // so the chunk loop (F11) reuses the exact session + SSE flow.
-function _streamOneMatchSession(files, baseIndex, ordered, ctx) {
+function _streamOneMatchSession(files, baseIndex, ctx) {
     return new Promise(async (resolve) => {
         // Stage 1: POST the file list to register a server-side session.
         // This avoids URL query-string size limits that would break large batches.
@@ -186,9 +242,19 @@ function _streamOneMatchSession(files, baseIndex, ordered, ctx) {
             }
         });
 
+        // A file needs its fingerprint computed — the slow part of a StashDB match.
+        es.addEventListener('stage', (e) => {
+            const d = JSON.parse(e.data);
+            const short = d.filename.length > 60 ? '…' + d.filename.slice(-57) : d.filename;
+            showStatus(t('status.matching_fingerprint', { filename: short }));
+        });
+
         es.addEventListener('result', (e) => {
             const d = JSON.parse(e.data);
-            ordered[baseIndex + d.index] = d.match;
+            if (ctx.onResult) { ctx.onResult(d.index, d.match); return; }
+            d.match[MATCH_ORDER] = baseIndex + d.index;
+            _matchArrivals.push(d.match);
+            _matchLiveRender.request();
         });
 
         es.addEventListener('done', (e) => {
@@ -220,13 +286,83 @@ function _streamOneMatchSession(files, baseIndex, ordered, ctx) {
     });
 }
 
+// ═══ Retrying failed lookups (R18) ═══
+// A lookup that failed (key, rate limit, network) is not a miss. Retrying asks
+// the provider again for those files only: every other row, its selection and
+// its edits stay as they are, and nothing is rescanned.
+
+function _lookupFailures() {
+    return matchedResults.map((result, i) => (result.lookup_error ? i : null)).filter(i => i !== null);
+}
+
+async function retryFailedLookups(indices = _lookupFailures()) {
+    if (_matchInProgress || !indices.length) return;
+    const datasource = document.getElementById('datasource').value;
+    const total = indices.length;
+    const chunks = Math.ceil(total / MATCH_CHUNK_SIZE);
+    _matchStopped = false;
+    _matchTotal = total;
+    showStatus(t('match.retrying', { n: total }));
+    progressFill.style.width = '0%';
+    _setMatchRunning(true);
+    let fixed = 0;
+    for (let chunk = 0; chunk < chunks && !_matchStopped; chunk++) {
+        const targets = indices.slice(chunk * MATCH_CHUNK_SIZE, (chunk + 1) * MATCH_CHUNK_SIZE);
+        const out = await _streamOneMatchSession(targets.map(i => matchedResults[i].original), chunk * MATCH_CHUNK_SIZE, {
+            datasource, refresh: false, total, chunks, chunk: chunk + 1,
+            onResult: (position, result) => {
+                const target = targets[position];
+                result[MATCH_ORDER] = matchedResults[target][MATCH_ORDER];
+                matchedResults[target] = result;
+                if (!result.match) return;
+                selectedMatchIndices.add(target);
+                fixed++;
+            },
+        });
+        if (out.error) break;
+    }
+    if (_matchStopped) return;      // cancelMatch → _finishMatch published what arrived
+    _setMatchRunning(false);
+    displayMatches(false);
+    showStatus(t('match.retried', { fixed, total, left: _lookupFailures().length }), fixed ? 'success' : 'info');
+    btnRename.disabled = matchedResults.filter(m => m.match).length === 0;
+}
+
+/** Beside the source picker: shown only while the provider is pausing or refusing the key. */
+async function refreshProviderStatus() {
+    const pill = document.getElementById('provider-status');
+    if (!pill) return;
+    let status;
+    try {
+        const response = await fetch('/api/provider-status');
+        if (!response.ok) return;
+        status = await response.json();
+    } catch (_) {
+        return;   // the status is a hint; the rows still say what failed
+    }
+    const state = status[document.getElementById('datasource').value] || {};
+    const shown = state.state === 'waiting' || state.state === 'key_rejected';
+    pill.hidden = !shown;
+    pill.className = `provider-status is-${state.state}`;
+    pill.textContent = shown ? t(`provider.${state.state}`, { seconds: state.wait_seconds }) : '';
+}
+
+document.getElementById('datasource')?.addEventListener('change', refreshProviderStatus);
+
 // ═══ Write NFO ═══
+
+/** The row's NFO button is an icon; its state is named for screen readers and the tooltip. */
+function _setNfoButton(btn, icon, label) {
+    btn.textContent = icon;
+    btn.title = label;
+    btn.setAttribute('aria-label', label);
+}
 async function writeNfo(index) {
     const result = matchedResults[index];
     if (!result || !result.match) return;
 
     const btn = document.getElementById(`nfo-btn-${index}`);
-    if (btn) { btn.disabled = true; btn.textContent = '⏳ Writing…'; }
+    if (btn) { btn.disabled = true; _setNfoButton(btn, '⏳', t('match.nfo_writing')); }
 
     try {
         const resp = await fetch('/api/write-nfo', {
@@ -242,10 +378,10 @@ async function writeNfo(index) {
         });
         const data = await resp.json();
         if (!resp.ok) throw new Error(data.detail || resp.statusText);
-        if (btn) { btn.textContent = '✅ NFO Written'; btn.style.color = 'var(--success)'; }
+        if (btn) { _setNfoButton(btn, '✅', t('match.nfo_written')); btn.style.color = 'var(--success)'; }
     } catch (err) {
-        if (btn) { btn.disabled = false; btn.textContent = '📄 Write NFO'; }
-        showStatus(`NFO write failed: ${escapeHtml(err.message)}`, 'error');
+        if (btn) { btn.disabled = false; _setNfoButton(btn, '📄', t('match.write_nfo')); }
+        showStatus(t('match.nfo_write_failed', { reason: err.message }), 'error');
     }
 }
 
@@ -257,13 +393,16 @@ async function writeAllNfos() {
     if (toWrite.length === 0) return;
 
     const allBtn = document.getElementById('write-all-nfo-btn');
-    if (allBtn) { allBtn.disabled = true; allBtn.textContent = '⏳ Writing…'; }
+    if (allBtn) { allBtn.disabled = true; allBtn.textContent = `⏳ ${t('match.nfo_writing')}`; }
 
-    showStatus(`Writing NFOs for ${toWrite.length} files…`);
+    showStatus(t('match.nfo_bulk_progress', { n: toWrite.length }));
     progressFill.style.width = '0%';
 
-    let done = 0;
+    let attempted = 0;
+    let written = 0;
+    let firstError = '';
     for (const { r, i } of toWrite) {
+        const btn = document.getElementById(`nfo-btn-${i}`);
         try {
             const resp = await fetch('/api/write-nfo', {
                 method: 'POST',
@@ -271,17 +410,29 @@ async function writeAllNfos() {
                 body: JSON.stringify({ file_path: r.original.path, scene_data: r.match, file_data: r.original }),
             });
             const data = await resp.json();
-            if (resp.ok) {
-                const btn = document.getElementById(`nfo-btn-${i}`);
-                if (btn) { btn.textContent = '✅ NFO Written'; btn.style.color = 'var(--success)'; btn.disabled = true; }
-            }
-        } catch (_) { /* skip individual errors; per-button state shows result */ }
-        done++;
-        progressFill.style.width = `${Math.round((done / toWrite.length) * 100)}%`;
+            if (!resp.ok) throw new Error(data.detail || resp.statusText);
+            written++;
+            if (btn) { _setNfoButton(btn, '✅', t('match.nfo_written')); btn.style.color = 'var(--success)'; btn.disabled = true; }
+        } catch (err) {
+            firstError = firstError || err.message;
+            // The row stays clickable: it is the retry for this one file.
+            if (btn) { btn.disabled = false; _setNfoButton(btn, '📄', t('match.write_nfo')); btn.title = err.message; }
+        }
+        attempted++;
+        progressFill.style.width = `${Math.round((attempted / toWrite.length) * 100)}%`;
     }
 
-    if (allBtn) { allBtn.disabled = false; allBtn.textContent = '✅ All NFOs Written'; allBtn.style.color = 'var(--success)'; }
-    showStatus(`NFOs written for ${done} / ${toWrite.length} files.`, 'success');
+    const failed = attempted - written;
+    if (allBtn) {
+        allBtn.disabled = false;
+        allBtn.textContent = failed ? t('match.nfo_bulk_retry') : `✅ ${t('match.nfo_all_written')}`;
+        allBtn.style.color = failed ? '' : 'var(--success)';
+    }
+    if (failed) {
+        showStatus(t('match.nfo_bulk_failed', { written, failed, reason: firstError }), 'error');
+        return;
+    }
+    showStatus(t('match.nfo_bulk_done', { written, total: toWrite.length }), 'success');
     setTimeout(() => { statusBar.classList.add('hidden'); progressFill.style.width = '0%'; }, 3000);
 }
 
@@ -308,13 +459,75 @@ function _matchBadge(result) {
     if (result.user_confirmed) {
         return mk('conf-verified', '★', t('match.confirmed'), t('match.confirmed_hint'));
     }
+    if (result.previous_decision) {
+        return mk('conf-cached', '⇄', t('match.new_proposal'),
+                  t('match.new_proposal_hint', { title: result.previous_decision.title || '' }));
+    }
+    if (result.confirmation_unverified) {
+        return mk('conf-cached', '☆', t('match.confirm_unverified'), t('match.confirm_unverified_hint'));
+    }
     if (result.cached || result.match_method === 'cache') {
         return mk('conf-cached', '⚡', t('match.cached'), t('match.cached_hint'));
     }
-    if (result.match_method === 'fingerprint') {
-        return mk('conf-verified', '✓', t('match.fingerprint'), t('match.fingerprint_hint'));
-    }
+    if (result.match_method === 'fingerprint') return _fingerprintBadge(result, mk);
     return '';
+}
+
+/**
+ * R05: a card whose fields come from more than one source says which, and
+ * where a locked or chosen value differs from what this match offered.
+ */
+function _mergeBadge(result) {
+    const sources = result.field_sources || {};
+    const fields = Object.keys(sources);
+    if (!fields.length) return '';
+    const parts = fields.map(field => {
+        const chosen = sources[field];
+        const lock = chosen.locked ? `, ${t('merge.locked')}` : '';
+        const differs = chosen.offered != null && JSON.stringify(chosen.offered) !== JSON.stringify(chosen.value)
+            ? ` — ${t('merge.offered', { value: Array.isArray(chosen.offered) ? chosen.offered.join(', ') : chosen.offered })}`
+            : '';
+        return `${t('merge.field_' + field)}: ${t('merge.source_' + chosen.source)}${lock}${differs}`;
+    });
+    const label = t('merge.badge');
+    return `<span class="conf-cached" role="img" aria-label="${escapeHtml(label)}" title="${
+        escapeHtml(`${label} — ${parts.join(' · ')}`)}">⧉</span>`;
+}
+
+/** R05: an alternative still keeps the fields locked for this file. Fields that
+ *  follow a source are applied again by the server at the next match. */
+function _withLockedFields(scene, sources) {
+    const kept = { ...scene };
+    Object.entries(sources || {}).forEach(([field, chosen]) => { if (chosen.locked) kept[field] = chosen.value; });
+    return kept;
+}
+
+/**
+ * A fingerprint badge that says only what the evidence supports (F15): which
+ * hashes were looked up, whether more than one scene answered, and whether the
+ * file's details disagree. Nothing here claims the file is byte-identical.
+ */
+function _fingerprintBadge(result, mk) {
+    const evidence = result.fingerprint || {};
+    if (evidence.candidates > 1) {
+        return mk('conf-cached', '⚠', t('match.fingerprint_ambiguous'),
+                  t('match.fingerprint_ambiguous_hint', { n: evidence.candidates }));
+    }
+    if ((evidence.conflicts || []).length) {
+        const fields = evidence.conflicts.map(c => t(`match.conflict_${c}`)).join(', ');
+        return mk('conf-cached', '⚠', t('match.fingerprint_conflict'),
+                  t('match.fingerprint_conflict_hint', { fields }));
+    }
+    if ((evidence.queried || []).includes('PHASH')) {
+        return mk('conf-verified', '≈', t('match.fingerprint_perceptual'), t('match.fingerprint_perceptual_hint'));
+    }
+    return mk('conf-verified', '✓', t('match.fingerprint'), t('match.fingerprint_hint'));
+}
+
+/** Several scenes or contradicting details: a person decides, not the bulk selector. */
+function _fingerprintNeedsReview(result) {
+    const evidence = result.fingerprint;
+    return Boolean(evidence && (evidence.candidates > 1 || (evidence.conflicts || []).length));
 }
 
 /**
@@ -355,14 +568,12 @@ function _buildMatchRow({ result, index }) {
         node.id = `match-item-${index}`;
         node.querySelector('.match-cb').dataset.index = index;
         // F15: a failed provider call is NOT "no match" — say the lookup
-        // errored (auth/rate-limit/network/internal) so the user knows the
-        // result is unknown rather than absent. Unknown kinds render as
-        // "internal" so a future kind never shows a raw i18n key.
-        if (result.lookup_error) {
-            const kind = ['auth', 'rate_limit', 'network', 'internal']
-                .includes(result.lookup_error) ? result.lookup_error : 'internal';
-            node.querySelector('[data-nomatch]').textContent =
-                `⚠ ${t('match.lookup_error_' + kind)}`;
+        // errored so the user knows the result is unknown rather than absent.
+        if (result.review_stale) {
+            // R03: the file changed after this review was saved; its old match was dropped.
+            node.querySelector('[data-nomatch]').textContent = `⚠ ${t('review.stale_row')}`;
+        } else if (result.lookup_error) {
+            node.querySelector('[data-nomatch]').textContent = `⚠ ${lookupErrorMessage(result.lookup_error)}`;
         } else {
             node.querySelector('[data-nomatch]').textContent = `❌ ${t('match.no_match')}`;
         }
@@ -374,6 +585,15 @@ function _buildMatchRow({ result, index }) {
         const editBtn = node.querySelector('[data-edit]');
         editBtn.textContent = `✏️ ${t('match.edit_manually')}`;
         editBtn.addEventListener('click', () => openManualEditModal(orig));
+        if (result.lookup_error) {
+            const retryBtn = document.createElement('button');
+            retryBtn.type = 'button';
+            retryBtn.className = editBtn.className;
+            retryBtn.dataset.retry = '';
+            retryBtn.textContent = `↻ ${t('match.retry_one')}`;
+            retryBtn.addEventListener('click', () => retryFailedLookups([index]));
+            editBtn.before(retryBtn);
+        }
         _wireRemoveButton(node, orig);
         return node;
     }
@@ -460,7 +680,9 @@ function _buildMatchRow({ result, index }) {
 
     // Confidence: badge slot + band + bar + evidence note
     const band = _confidenceBand(result.confidence);
-    const badgeHtml = _matchBadge(result);
+    const later = result.postponed
+        ? `<span class="conf-later">${escapeHtml(t('commands.later_badge'))}</span>` : '';
+    const badgeHtml = _matchBadge(result) + _mergeBadge(result) + later;
     if (badgeHtml) {
         const slot = node.querySelector('[data-badge]');
         slot.innerHTML = badgeHtml;   // helper output is pre-escaped
@@ -484,7 +706,7 @@ function _buildMatchRow({ result, index }) {
     editBtn.textContent = '✏️';
     editBtn.title = t('match.edit_btn');
     editBtn.setAttribute('aria-label', t('match.edit_btn'));
-    editBtn.addEventListener('click', () => openManualEditModal(orig));
+    editBtn.addEventListener('click', () => openManualEditModal(orig, result.match));
     const nfoBtn = node.querySelector('[data-nfo]');
     nfoBtn.id = `nfo-btn-${index}`;
     nfoBtn.textContent = '📄';
@@ -566,26 +788,44 @@ function useAlternative(index, altIdx) {
     const r = matchedResults[index];
     if (!r || !Array.isArray(r.alternatives) || !r.alternatives[altIdx]) return;
     const alt = r.alternatives[altIdx];
-    const prev = r.match;
+    // A reorder belongs to the candidate it was made on, and is not kept when
+    // switching away: the one being left returns to the list as suggested.
+    const prev = _candidateAsSuggested(r);
+    _resetCandidateState(r);
     r.alternatives = r.alternatives.slice();
     r.alternatives[altIdx] = prev;
-    r.match = alt;
-    r.user_confirmed = true;
+    const chosen = _withLockedFields(alt, r.field_sources);
+    r.field_sources = Object.fromEntries(Object.entries(r.field_sources || {}).filter(([, s]) => s.locked));
+    r.match = chosen;
     r.match_method = 'user_pick';
     r.cached = false;
     r.confidence = 100;
     r.coverage = null;
     r.match_fields = [];
-
-    if (r.original && r.original.oshash) {
-        fetch('/api/confirm-match', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ oshash: r.original.oshash, scene: alt }),
-        }).catch(() => { /* fire-and-forget — the swap already applied locally */ });
-    }
-
+    delete r.previous_decision;
+    delete r.confirmation_unverified;
+    // Confirmed only once the server has recorded it; until then it is a pick.
+    r.user_confirmed = false;
     displayMatches(false);   // preserve selection + filter, re-render the rows
+    _confirmOnServer(r, alt, chosen);
+}
+
+// Record `scene` as the file's confirmed match. The row shows it confirmed only
+// once the server has recorded it, and only if it still shows `shown` by then.
+function _confirmOnServer(r, scene, shown, onConfirmed = () => displayMatches(false)) {
+    if (!r.original || !r.original.oshash) return;
+    fetch('/api/confirm-match', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ oshash: r.original.oshash, scene }),
+    }).then((res) => {
+        if (!res.ok) throw new Error(res.statusText);
+        if (r.match !== shown) return;   // the user picked again meanwhile
+        r.user_confirmed = true;
+        onConfirmed();
+    }).catch(() => {
+        showToast(t('match.confirm_failed_title'), t('match.confirm_failed', { title: scene.title || '' }), 'error', 5000);
+    });
 }
 
 // ── Output-name preview (label chip, option B) ────────────────────────────────
@@ -604,7 +844,7 @@ function _refreshNamePreviews() {
 
 async function _fetchNamePreviews() {
     const rows = matchedResults
-        .map((r, i) => ({ r, i }))
+        .map((r, i) => ({ r, i, scene: JSON.stringify(r && r.match) }))
         .filter(({ r }) => r && r.match && r.original && r.original.path);
     if (!rows.length) return;
     try {
@@ -624,7 +864,9 @@ async function _fetchNamePreviews() {
         });
         if (!resp.ok) return;
         const { names, same } = await resp.json();
-        rows.forEach(({ r, i }, k) => {
+        rows.forEach(({ r, i, scene }, k) => {
+            // A name computed for a scene the row no longer shows is not its name.
+            if (JSON.stringify(r.match) !== scene) return;
             r._preview_name = names[k] || null;
             r._preview_same = Array.isArray(same) ? same[k] : null;
             _paintOutputName(i, r._preview_name);
@@ -676,6 +918,37 @@ function _genderGlyph(g) {
 
 // Build the chip strip inside [data-performers] (textContent only — same XSS
 // discipline as the rest of the row) and the order-note line beneath it.
+/**
+ * Snapshot the selected candidate's own order once, so "Reset to automatic" is
+ * exact however many manual moves happen. Cleared whenever another candidate is
+ * chosen (F16), so the snapshot always belongs to the scene on the card.
+ */
+function _seedSuggestedOrder(result) {
+    if (result._orig_performers) return;
+    const m = result.match;
+    result._orig_performers = m.performers.slice();
+    result._orig_genders = Array.isArray(m.performer_genders) ? m.performer_genders.slice() : null;
+}
+
+/** The current candidate in its suggested order, without the user's reordering. */
+function _candidateAsSuggested(result) {
+    const m = result.match;
+    if (!Array.isArray(result._orig_performers)) return m;
+    const suggested = { ...m, performers: result._orig_performers.slice() };
+    if (result._orig_genders) suggested.performer_genders = result._orig_genders.slice();
+    return suggested;
+}
+
+/** Forget everything derived from the candidate a row showed before. */
+function _resetCandidateState(result) {
+    delete result._orig_performers;
+    delete result._orig_genders;
+    delete result._flash_performer;
+    delete result._preview_name;
+    delete result._preview_same;
+    result.performer_order_manual = false;
+}
+
 function _renderPerformerStrip(el, noteEl, result, index) {
     const m = result.match;
     const perfs = m.performers;
@@ -685,13 +958,7 @@ function _renderPerformerStrip(el, noteEl, result, index) {
         el.textContent = perfs.join(', ');
         return;                      // the order note renders independently
     }
-    // Snapshot the server-given order once so "Reset to automatic" is exact
-    // regardless of how many manual moves happened since.
-    if (!result._orig_performers) {
-        result._orig_performers = perfs.slice();
-        result._orig_genders = Array.isArray(m.performer_genders)
-            ? m.performer_genders.slice() : null;
-    }
+    _seedSuggestedOrder(result);
     const genders = Array.isArray(m.performer_genders) ? m.performer_genders : [];
     perfs.forEach((name, i) => {
         const chip = document.createElement('span');
@@ -877,7 +1144,9 @@ let matchFilter = 'all';   // all | review | high | confirmed | unmatched
 function _matchCategory(result) {
     if (!result.match) return 'unmatched';
     if (result.user_confirmed) return 'confirmed';
-    if (result.match_method === 'fingerprint') return 'high';  // near-certain
+    if (result.previous_decision || result.confirmation_unverified) return 'review';
+    if (_fingerprintNeedsReview(result)) return 'review';
+    if (result.match_method === 'fingerprint') return 'high';  // one hit, nothing against it
     const lowCoverage =
         typeof result.coverage === 'number' && result.coverage < MATCH_REVIEW_COVERAGE_MIN;
     if (result.confidence >= 80 && !lowCoverage) return 'high';
@@ -916,6 +1185,7 @@ function displayMatches(resetSelection = true) {
         matchFilter = 'all';
     }
     const matchedCount = matchedResults.filter(m => m.match).length;
+    const failures = _lookupFailures().length;
 
     // Category counts for the filter bar.
     const counts = { all: matchedResults.length, review: 0, high: 0, confirmed: 0, unmatched: 0 };
@@ -933,6 +1203,8 @@ function displayMatches(resetSelection = true) {
                 </label>
                 <h3>${escapeHtml(t('match.matched_scenes'))} &nbsp;<span class="selection-count" id="match-sel-count">${matchedCount}</span> / ${matchedResults.length} selected</h3>
                 <button class="glass-btn match-writeall-btn" id="write-all-nfo-btn" onclick="writeAllNfos()">📄 ${escapeHtml(t('match.write_all_nfos'))}</button>
+                <button class="glass-btn match-writeall-btn" id="patch-open-btn" type="button" onclick="openPatchModal()">${escapeHtml(t('patch.button'))}</button>
+                ${failures ? `<button class="glass-btn match-writeall-btn" id="retry-failed-btn" type="button" onclick="retryFailedLookups()">↻ ${escapeHtml(t('match.retry_failed', { n: failures }))}</button>` : ''}
             </div>
             ${matchedCount > 0 ? _matchFilterBarHtml(counts) : ''}
         </div>`;
@@ -965,7 +1237,11 @@ function displayMatches(resetSelection = true) {
     // Windowed rows from the <template> clone.
     const rowsHost = document.createElement('div');
     resultsContainer.appendChild(rowsHost);
-    _renderWindowed(rowsHost, items, _buildMatchRow, MATCH_RENDER_CAP, _updateMatchUI);
+    const cap = _matchListExpanded ? items.length : MATCH_RENDER_CAP;
+    _renderWindowed(rowsHost, items, _buildMatchRow, cap, () => {
+        _matchListExpanded = true;   // later redraws keep it expanded
+        _updateMatchUI();
+    });
 
     _updateMatchUI();
     updateTemplatePreview();   // matched data available — preview is now most accurate
@@ -1023,6 +1299,7 @@ function _updateMatchUI() {
         const row = document.getElementById(`match-item-${i}`);
         if (row) row.classList.toggle('unselected', !selectedMatchIndices.has(i));
     });
-    btnRename.disabled = sel === 0;
+    // Renaming waits for matching: a running match is still adding results.
+    btnRename.disabled = sel === 0 || _matchInProgress;
 }
 

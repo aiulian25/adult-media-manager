@@ -13,6 +13,9 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
+# A package must never be built from code that fails its own checks.
+python3 tests/run_checks.py
+
 # ── Config ────────────────────────────────────────────────────────────────────
 PY_VERSION="3.12.13"
 BUILD_DATE="20260602"
@@ -28,6 +31,12 @@ case "$ARCH" in x86_64|aarch64) ;; *) echo "AMM_BUILD_ARCH must be x86_64 or aar
 HOST_ARCH="$(uname -m)"
 CROSS=""
 [ "$ARCH" != "$HOST_ARCH" ] && CROSS=1
+# sha256 per arch from the release's published SHA256SUMS. A new PY_VERSION or
+# BUILD_DATE needs both replaced: nothing is extracted unless it matches.
+case "$ARCH" in
+    aarch64) PY_SHA256="437c8514d7ebf42db9e989d73971ce49778fd466e5187d753c18234bbd28ad66" ;;
+    *)       PY_SHA256="191b5188b42886fb8a14968d714571e8f3d1cef92ac7ad4c7e24cc4d0929b194" ;;
+esac
 TARBALL="cpython-${PY_VERSION}+${BUILD_DATE}-${ARCH}-unknown-linux-gnu-install_only_stripped.tar.gz"
 ENCODED_TARBALL="cpython-${PY_VERSION}%2B${BUILD_DATE}-${ARCH}-unknown-linux-gnu-install_only_stripped.tar.gz"
 DOWNLOAD_URL="https://github.com/astral-sh/python-build-standalone/releases/download/${BUILD_DATE}/${ENCODED_TARBALL}"
@@ -41,7 +50,8 @@ echo "Target arch: ${ARCH}$( [ -n "$CROSS" ] && echo ' (cross-staging on '"$HOST
 # Arch marker instead of executing the binary — a cross-staged aarch64 python
 # cannot run on the build host.
 PY_MARKER="${PYTHON_DIR}/.amm-py"
-WANT_PY="${PY_VERSION}-${ARCH}"
+# The checksum is part of the marker, so a copy staged before it was checked is replaced.
+WANT_PY="${PY_VERSION}-${ARCH} sha256:${PY_SHA256}"
 if [ -x "${PYTHON_DIR}/bin/python3" ]; then
     if [ "$(cat "$PY_MARKER" 2>/dev/null)" = "$WANT_PY" ]; then
         echo "✓ Bundled Python ${WANT_PY} already present — skipping download"
@@ -52,10 +62,15 @@ if [ -x "${PYTHON_DIR}/bin/python3" ]; then
 fi
 
 if [ ! -x "${PYTHON_DIR}/bin/python3" ]; then
-    TMP_TAR="/tmp/amm-python-standalone.tar.gz"
+    TMP_TAR="${TMPDIR:-/tmp}/amm-python-standalone.tar.gz"
     echo "→ Downloading Python ${PY_VERSION} standalone (stripped, ~25 MB)..."
     curl -fL --progress-bar -o "$TMP_TAR" "$DOWNLOAD_URL"
-    echo "→ Extracting..."
+    if ! echo "${PY_SHA256}  ${TMP_TAR}" | sha256sum -c --quiet - 2>/dev/null; then
+        rm -f "$TMP_TAR"
+        echo "✗ Python ${PY_VERSION} (${ARCH}) does not match its pinned sha256 — nothing extracted."
+        exit 1
+    fi
+    echo "→ Extracting (sha256 verified)..."
     mkdir -p "$PYTHON_DIR"
     tar -xzf "$TMP_TAR" -C "$PYTHON_DIR" --strip-components=1
     rm -f "$TMP_TAR"
@@ -150,6 +165,11 @@ rm -rf "$TOOLS_DIR"
 mkdir -p "$TOOLS_DIR/bin" "$TOOLS_DIR/lib"
 
 MKV_SRC="$(command -v mkvpropedit || true)"
+# How each tool got into this build, for the build manifest.
+MKV_SOURCE="absent"
+MKVEXTRACT_SOURCE="absent"
+AP_SOURCE="absent"
+FF_SOURCE="absent"
 if [ -n "$CROSS" ]; then
     echo "⚠ Cross-staging ${ARCH}: skipping mkvpropedit/AtomicParsley bundling (host"
     echo "  binaries are ${HOST_ARCH}; ldd cannot resolve cross-arch). deb/rpm declare"
@@ -180,6 +200,24 @@ export LD_LIBRARY_PATH="$HERE/../lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 exec "$HERE/mkvpropedit.bin" "$@"
 WRAP
     chmod +x "$TOOLS_DIR/bin/mkvpropedit"
+    MKV_SOURCE="host-copy"
+
+    # mkvextract reads a file's tags so an in-place edit can merge with them. Same
+    # package and same libraries. Without it, MKV embeds use the ffmpeg remux.
+    # AMM_MKVEXTRACT (set by electron/main.js) points here.
+    MKVEXTRACT_SRC="$(command -v mkvextract || true)"
+    if [ -n "$MKVEXTRACT_SRC" ]; then
+        cp -L "$MKVEXTRACT_SRC" "$TOOLS_DIR/bin/mkvextract.bin"
+        chmod +x "$TOOLS_DIR/bin/mkvextract.bin"
+        ldd "$MKVEXTRACT_SRC" | awk '/=> \// {print $3}' | sort -u | while read -r lib; do
+            base="$(basename "$lib")"
+            echo "$base" | grep -qE "$EXCLUDE" && continue
+            cp -Ln "$lib" "$TOOLS_DIR/lib/" 2>/dev/null || true
+        done
+        sed 's/mkvpropedit\.bin/mkvextract.bin/' "$TOOLS_DIR/bin/mkvpropedit" > "$TOOLS_DIR/bin/mkvextract"
+        chmod +x "$TOOLS_DIR/bin/mkvextract"
+        MKVEXTRACT_SOURCE="host-copy"
+    fi
 
     echo "✓ mkvpropedit bundled ($(du -sh "$TOOLS_DIR" | awk '{print $1}'))"
 else
@@ -216,6 +254,7 @@ export LD_LIBRARY_PATH="$HERE/../lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 exec "$HERE/AtomicParsley.bin" "$@"
 WRAP
     chmod +x "$TOOLS_DIR/bin/AtomicParsley"
+    AP_SOURCE="host-copy"
 
     echo "✓ AtomicParsley bundled"
 else
@@ -231,9 +270,10 @@ fi
 #
 # PREFERRED: the johnvansickle STATIC build — two self-contained binaries, no
 # shared libs, no launcher, no host-lib drift, ~160 MB unpacked vs ~200 MB of
-# ldd-copied system libs. Pinned by sha256; the tarball is cached in /tmp so
-# re-runs don't re-download. FALLBACK (download/verify failure): ldd-copy the
-# host ffmpeg with the same launcher mechanism as mkvpropedit above.
+# ldd-copied system libs. Pinned by sha256; the tarball is cached in $TMPDIR (/tmp) so
+# re-runs don't re-download. FALLBACK (download/verify failure), only when
+# AMM_ALLOW_HOST_FFMPEG=1: ldd-copy the host ffmpeg with the same launcher
+# mechanism as mkvpropedit above; the build manifest records it as host-copy.
 FFSTATIC_VERSION="7.0.2"
 # Per-arch static builds from the same source (F18): both sha256-pinned.
 case "$ARCH" in
@@ -244,14 +284,17 @@ case "$ARCH" in
 esac
 FFSTATIC_URLS="https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-${FFSTATIC_ARCHNAME}-static.tar.xz
 https://johnvansickle.com/ffmpeg/old-releases/ffmpeg-${FFSTATIC_VERSION}-${FFSTATIC_ARCHNAME}-static.tar.xz"
-FFSTATIC_TAR="/tmp/amm-ffmpeg-${FFSTATIC_VERSION}-${FFSTATIC_ARCHNAME}-static.tar.xz"
+FFSTATIC_TAR="${TMPDIR:-/tmp}/amm-ffmpeg-${FFSTATIC_VERSION}-${FFSTATIC_ARCHNAME}-static.tar.xz"
 FF_MARKER="$TOOLS_DIR/.amm-ffmpeg"
 WANT_FF="${FFSTATIC_VERSION}-${FFSTATIC_ARCHNAME}"
 
 ffmpeg_static_ok=""
+FFPROBE_SOURCE="absent"
 if [ -x "$TOOLS_DIR/bin/ffmpeg" ] && [ "$(cat "$FF_MARKER" 2>/dev/null)" = "$WANT_FF" ]; then
     echo "✓ Static ffmpeg ${WANT_FF} already bundled"
     ffmpeg_static_ok=1
+    FF_SOURCE="pinned-static"
+    FFPROBE_SOURCE="pinned-static"
 else
     for url in $FFSTATIC_URLS; do
         if [ ! -f "$FFSTATIC_TAR" ] || ! echo "${FFSTATIC_SHA256}  ${FFSTATIC_TAR}" | sha256sum -c --quiet - 2>/dev/null; then
@@ -270,6 +313,8 @@ else
             echo "$WANT_FF" > "$FF_MARKER"
             echo "✓ Static ffmpeg + ffprobe ${WANT_FF} bundled"
             ffmpeg_static_ok=1
+            FF_SOURCE="pinned-static"
+            FFPROBE_SOURCE="pinned-static"
             break
         else
             echo "⚠ sha256 mismatch for ${url} — trying next source"
@@ -282,6 +327,12 @@ if [ -z "$ffmpeg_static_ok" ] && [ -n "$CROSS" ]; then
     echo "✗ Cross-staging ${ARCH}: static ffmpeg is REQUIRED (no ldd fallback cross-arch)."
     exit 1
 fi
+if [ -z "$ffmpeg_static_ok" ] && [ "${AMM_ALLOW_HOST_FFMPEG:-}" != "1" ]; then
+    echo "✗ Static ffmpeg ${WANT_FF} could not be fetched and verified. A release ships the"
+    echo "  pinned build; to package this host's ffmpeg instead (recorded as host-copy in"
+    echo "  the build manifest), re-run with AMM_ALLOW_HOST_FFMPEG=1."
+    exit 1
+fi
 if [ -z "$ffmpeg_static_ok" ]; then
     echo "⚠ Static ffmpeg unavailable — falling back to ldd-copying the host build."
     FF_EXCLUDE='^(ld-linux.*|libc|libm|libdl|libpthread|librt|libresolv|libutil)\.so'
@@ -291,7 +342,8 @@ if [ -z "$ffmpeg_static_ok" ]; then
             echo "→ Bundling ${FTOOL} from ${FT_SRC} ..."
             cp -L "$FT_SRC" "$TOOLS_DIR/bin/${FTOOL}.bin"
             chmod +x "$TOOLS_DIR/bin/${FTOOL}.bin"
-            ldd "$FT_SRC" | awk '/=> \// {print $3}' | sort -u | while read -r lib; do
+            # A static host ffmpeg has no libraries: ldd says so and fails.
+            { ldd "$FT_SRC" || true; } | awk '/=> \// {print $3}' | sort -u | while read -r lib; do
                 base="$(basename "$lib")"
                 echo "$base" | grep -qE "$FF_EXCLUDE" && continue
                 [ -e "$TOOLS_DIR/lib/$base" ] || cp -L "$lib" "$TOOLS_DIR/lib/" 2>/dev/null || true
@@ -303,6 +355,7 @@ export LD_LIBRARY_PATH="$HERE/../lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 exec "$HERE/$(basename "$0").bin" "$@"
 WRAP
             chmod +x "$TOOLS_DIR/bin/${FTOOL}"
+            if [ "$FTOOL" = "ffmpeg" ]; then FF_SOURCE="host-copy"; else FFPROBE_SOURCE="host-copy"; fi
             echo "✓ ${FTOOL} bundled (ldd)"
         else
             echo "⚠ ${FTOOL} not found on build host — the AppImage will rely on the"
@@ -311,6 +364,18 @@ WRAP
     done
 fi
 echo "  bundled-tools total: $(du -sh "$TOOLS_DIR" | awk '{print $1}')"
+
+# ── Build manifest + release smoke check ──────────────────────────────────────
+# What this build actually ships, read back by /api/tools; then every staged
+# binary must be for ${ARCH} before electron-builder may pack it.
+python3 tools/build-manifest.py native --arch "$ARCH" --tools-dir "$TOOLS_DIR" \
+    --python-version "${PY_VERSION}+${BUILD_DATE}" --python-sha256 "$PY_SHA256" \
+    --tool "ffmpeg=${FF_SOURCE}" --tool "ffprobe=${FFPROBE_SOURCE}" \
+    --tool "mkvpropedit=${MKV_SOURCE}" --tool "mkvextract=${MKVEXTRACT_SOURCE}" \
+    --tool "atomicparsley=${AP_SOURCE}" \
+    $( [ -z "$CROSS" ] && echo --run-tools ) \
+    --output "$TOOLS_DIR/build-manifest.json"
+python3 tools/verify-release.py --arch "$ARCH"
 
 # ── Summary ───────────────────────────────────────────────────────────────────
 # Cross-staged binaries can't execute on the build host — report the marker.

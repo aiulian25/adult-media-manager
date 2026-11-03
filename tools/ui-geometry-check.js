@@ -25,13 +25,14 @@
 const URL = process.env.AMM_URL || 'http://127.0.0.1:8000';
 const CHROME = process.env.CHROME_PATH || '/usr/bin/google-chrome';
 
+const EXIT_SKIPPED = 77;
+
 let puppeteer;
 try {
     puppeteer = require('puppeteer-core');
 } catch {
-    console.error('SKIP: puppeteer-core is not installed.\n' +
-                  '      npm install --no-save puppeteer-core@23');
-    process.exit(0);
+    console.error('SKIP: puppeteer-core is not installed. Run: npm ci');
+    process.exit(EXIT_SKIPPED);
 }
 
 // Every icon-only control: the rendered glyph must stay square (a squashed

@@ -2,10 +2,11 @@
 
 const { app, BrowserWindow, nativeImage, shell, dialog, ipcMain } = require("electron");
 const { spawn, execFileSync }                     = require("child_process");
-const { pickAsset, downloadAsset, verifyFile }    = require("./updater");
+const { pickAsset, downloadAsset, verifyFile, UNVERIFIABLE } = require("./updater");
 const path  = require("path");
 const fs    = require("fs");
 const os    = require("os");
+const crypto = require("crypto");
 const http  = require("http");
 const net   = require("net");
 
@@ -32,6 +33,13 @@ let mainWindow = null;
 // the window's waitForServer would time out, so the app "fails to launch". 47821
 // is only the *preferred* value; startPython/waitForServer/loadURL all read PORT.
 let PORT       = 47821;
+
+// Credential for this launch's backend, so another local program or a browser tab
+// can't drive it just because it listens on loopback. Added to requests in this
+// process (see protectBackendRequests), so it never reaches page code, URLs or
+// storage. Not taken from the environment, so it can't be inherited or preset.
+const API_TOKEN = crypto.randomBytes(32).toString("hex");
+const API_TOKEN_HEADER = "X-AMM-Token";
 
 // How often to re-check whether the backend is up. The backend reaches /api/health
 // in ~0.4 s, so a 300 ms tick spent most of its life waiting on a server that was
@@ -122,6 +130,15 @@ function findMkvpropedit() {
     return null;
 }
 
+// mkvextract sits beside it. The backend needs it to merge with a file's existing
+// tags, and uses the ffmpeg remux for MKV files when it can't find it.
+function findMkvextract() {
+    const mkvpropedit = findMkvpropedit();
+    if (!mkvpropedit) return null;
+    const candidate = path.join(path.dirname(mkvpropedit), "mkvextract");
+    try { fs.accessSync(candidate, fs.constants.X_OK); return candidate; } catch { return null; }
+}
+
 // ── Bundled AtomicParsley resolution (review item R4) ─────────────────────────
 // Same as mkvpropedit but for MP4/M4V/MOV in-place tagging; the backend honours
 // it via AMM_ATOMICPARSLEY (_atomicparsley_path). Absent → PATH → ffmpeg remux.
@@ -198,6 +215,31 @@ function buildExtraRoots() {
     return [...roots].filter(r => r && r !== "/").join(":");
 }
 
+function protectBackendRequests(session) {
+    session.webRequest.onBeforeSendHeaders(
+        { urls: [`http://127.0.0.1:${PORT}/*`] },
+        (details, callback) => {
+            details.requestHeaders[API_TOKEN_HEADER] = API_TOKEN;
+            callback({ requestHeaders: details.requestHeaders });
+        });
+}
+
+// The backend options a launcher may pass on, shared with docker-compose.yml.
+const BACKEND_OPTIONS = require(path.join(__dirname, "..", "app", "backend-options.json")).options;
+
+/**
+ * Copy each native backend option the user set into the child's environment.
+ * Launcher-managed values already in childEnv (DATA_DIR, the token, the extra
+ * roots) are never native options, so nothing here overrides them.
+ */
+function forwardBackendOptions(childEnv, parentEnv, options) {
+    for (const option of options) {
+        if (!option.native) continue;
+        const value = (parentEnv[option.name] || "").trim();
+        if (value) childEnv[option.name] = value;
+    }
+}
+
 // ── Start Python backend ──────────────────────────────────────────────────────
 function startPython() {
     const python = findPython();
@@ -221,6 +263,7 @@ function startPython() {
         // The backend uses this to lift the Docker-centric path allowlist so
         // users can browse and scan any directory on their machine.
         AMM_NATIVE:       "1",
+        AMM_API_TOKEN:    API_TOKEN,
         AMM_HOME:         os.homedir(),
         // Single version source for the native build: app.getVersion() reads
         // package.json's version, so the backend's /docs + /api/health match the
@@ -250,6 +293,8 @@ function startPython() {
     const mkvpropedit = findMkvpropedit();
     if (mkvpropedit) {
         childEnv.AMM_MKVPROPEDIT = mkvpropedit;
+        const mkvextract = findMkvextract();
+        if (mkvextract) childEnv.AMM_MKVEXTRACT = mkvextract;
         console.log("[main] Bundled mkvpropedit:", mkvpropedit);
     } else {
         console.warn("[main] bundled mkvpropedit not found — smart mode uses PATH/ffmpeg fallback");
@@ -280,22 +325,13 @@ function startPython() {
         console.warn("[main] bundled ffprobe not found — duration/quality probes use PATH ffprobe");
     }
 
-    // ── Optional API key passthrough ─────────────────────────────────────────
-    // Power users may set TPDB_API_KEY / STASHDB_API_KEY in their shell (e.g.
-    // .bashrc or a wrapper script). If present they are forwarded here and the
-    // backend treats them as "env" source — they take priority over anything
-    // saved via the Settings modal, exactly as docker-compose vars do.
-    // If NOT set in the shell the backend falls back to settings.json, which
-    // is what the Settings modal writes to.
-    // AMM_EMBED_CONCURRENCY rides along for the same reason: the backend treats
-    // env as authoritative over the Settings modal, and without this a desktop
-    // user who exported it in their shell would silently get the default while
-    // the UI showed an editable control. With it, the control correctly renders
-    // read-only — same precedence as Docker.
-    for (const key of ["TPDB_API_KEY", "STASHDB_API_KEY", "AMM_EMBED_CONCURRENCY"]) {
-        const val = process.env[key];
-        if (val && val.trim()) childEnv[key] = val.trim();
-    }
+    // ── Settings from the environment ────────────────────────────────────────
+    // A user may set backend options in their shell or a wrapper script. Every
+    // option app/backend-options.json marks "native" is passed on, so privacy
+    // choices like AMM_UPDATE_CHECK=0 and AMM_FETCH_POSTERS=0 take effect exactly
+    // as they do in Docker, and nothing else from the parent environment leaks
+    // through. API keys set this way take priority over the Settings modal.
+    forwardBackendOptions(childEnv, process.env, BACKEND_OPTIONS);
 
     // Ensure data directory exists before Python tries to open files inside it
     try { fs.mkdirSync(DATA_DIR, { recursive: true }); } catch {}
@@ -470,6 +506,7 @@ ipcMain.handle("dialog:open", async (_e, mode) => {
 
 // Set only after a fully verified download; the sole thing update:install may act on.
 let pendingUpdate = null;
+let downloadInFlight = false;
 let installInFlight = false;
 // Set once an update is installed on disk and a restart would activate it.
 // update:restart (renderer's "Restart" button) consumes it — the renderer
@@ -484,10 +521,14 @@ function hasPkexec() {
 }
 
 ipcMain.handle("update:download", async (evt) => {
+    if (downloadInFlight) return { ok: false, error: "The update is already downloading." };
+    if (installInFlight) return { ok: false, error: "An install is already in progress." };
+    downloadInFlight = true;
     try {
         // Ask our own backend (cached GitHub check) — never the renderer.
         const info = await new Promise((resolve, reject) => {
-            http.get(`http://127.0.0.1:${PORT}/api/version`, res => {
+            http.get(`http://127.0.0.1:${PORT}/api/version`,
+                     { headers: { [API_TOKEN_HEADER]: API_TOKEN } }, res => {
                 let body = "";
                 res.on("data", d => { body += d; });
                 res.on("end", () => {
@@ -536,7 +577,9 @@ ipcMain.handle("update:download", async (evt) => {
         return { ok: true, name: asset.name, file: dest, pkgType, latest: info.update.latest, canInstall };
     } catch (err) {
         console.error("[main] update download failed:", err.message);
-        return { ok: false, error: err.message };
+        return { ok: false, error: err.message, unverifiable: err.code === UNVERIFIABLE };
+    } finally {
+        downloadInFlight = false;
     }
 });
 
@@ -544,6 +587,7 @@ ipcMain.handle("update:download", async (evt) => {
 // (see trust model above).
 ipcMain.handle("update:install", async () => {
     if (installInFlight) return { ok: false, error: "An install is already in progress." };
+    if (downloadInFlight) return { ok: false, error: "Wait for the update download to finish." };
     if (!pendingUpdate) return { ok: false, error: "No verified update download to install. Download the update first." };
     installInFlight = true;
     const { file, name, pkgType, latest, size, digest } = pendingUpdate;
@@ -783,6 +827,7 @@ async function startApp() {
         console.error("[main] Cache-clear on version change failed:", err.message);
     }
 
+    protectBackendRequests(mainWindow.webContents.session);
     mainWindow.loadURL(`http://127.0.0.1:${PORT}`);
 
     // Open external links (e.g. theporndb.net) in the system browser
