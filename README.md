@@ -78,6 +78,19 @@ Clean, flat interface with a live naming-template preview and three built-in the
 
 ---
 
+## What's New in v1.14.0
+
+- **Posters download again.** Since v1.13.0, every poster from StashDB failed in Docker with "the server could not be reached": the app tried only the site's IPv6 address, which Docker's default network can't reach. It now tries each address in turn. Files organized since then have no poster; **Poster only** below fills them in.
+- **Write just the poster, or just the NFO.** The Metadata picker has **NFO only (no poster)** and **Poster only** next to **Sidecars only (.nfo + poster)**, the old "Sidecar only". None of them touch the video. To add posters to files you already organized, keep the same template, choose **Move** and **Poster only**, and Rename: the files stay where they are.
+- **A poster that can't be downloaded says so** on the file's row, instead of the file quietly ending up without one.
+- **Sharp posters from a frame.** A frame picked in the manual editor used to become a 320-pixel-wide poster. It's now the video's full resolution, cut from the middle to the tall 2:3 shape Jellyfin and Plex show, and the picker marks that area on each frame. Posters saved earlier keep their old size until you save the frame again.
+- **Saved files aren't called unmatched any more.** After a manual save, the Unmatched panel could list the file you had just matched as "action required". It now lists only files with no match, and a separate line counts matched files a rename left out.
+- **A saved file isn't renamed twice by accident.** After a manual save the list ticked that file again, so the next Rename rewrote its metadata a second time (a full rewrite in Remux mode). Files saved in the editor now start unticked.
+- **"Will be skipped" was wrong.** A file whose name doesn't change still gets its metadata; only the move is skipped. The card now says "Name unchanged — metadata still written".
+- **The Resume banner goes away.** After resuming an interrupted batch of 20 files or fewer, the banner came back as if nothing had run.
+
+---
+
 ## What's New in v1.13.1
 
 - **`.ts` videos work again.** The FFmpeg bundled since v1.12.15 (7.0.2) crashed reading MPEG-TS files, so `.ts` videos couldn't be probed, fingerprinted or remuxed in Docker or the desktop apps. Every build now ships FFmpeg 8.1.3 (BtbN's GPL build, pinned by checksum), and the same binary runs on all four targets as before.
@@ -87,39 +100,6 @@ Clean, flat interface with a live naming-template preview and three built-in the
 - **Max performers applies everywhere.** The toolbar's example name and a manual save's rename now use it, like the match cards and the batch rename already did.
 - **No more made-up file names.** A template whose file-name part comes out empty — `***`, `{site}/{scene}` without a scene title, `{performers} - {scene}` with nothing to fill it — used to give the file a random `unmatched_…` name (a different one in the preview and the rename) or a hidden `.mp4`. Now the file is left where it is and the row says why. A manual save still saves the metadata. Files named that way by earlier versions are not touched.
 - **A slow preview never overwrites a newer one.** Typing a template quickly could leave the toolbar example or the match cards showing the name for what you had typed before.
-
----
-
-## What's New in v1.13.0
-
-**Before you upgrade (Docker):**
-- **The port is now this machine only.** The bundled `docker-compose.yml` publishes on `127.0.0.1`, because the API can move files in your media folders. If you open AMM from another device, set `AMM_BIND=0.0.0.0` and an `AMM_API_TOKEN` (for example `openssl rand -hex 32`) in `.env`. The browser asks for the token once.
-- **`PUID`/`PGID` now really apply.** The container runs as the user you set. It no longer changes the owner of your mounted media folders at every start; set `AMM_FIX_MEDIA_OWNERSHIP=1` if you relied on that (it changes only the folders themselves, never the files inside). If a media folder isn't writable by that user, the startup log says so.
-
-**New:**
-- **Saved reviews.** A scan's files, matches, edits and selection are saved as you work, so a refresh or a restart loses nothing. **Continue review** opens one again, and two tabs editing the same review are told so instead of overwriting each other.
-- **Watched folders.** Settings → Watched folders checks chosen folders for new videos. They wait in an **Inbox** beside Scan, and nothing is organized until you review them.
-- **Per-field sources and locks.** In the manual editor, take the title from one database and the date from the other, or lock a field. Later matches keep those choices.
-- **Update metadata without renaming.** **Update metadata…** changes only the fields you tick, previews each file's value now and after, and never moves a file. The rest of the NFO stays as it is.
-- **Backup and restore.** Settings → Backup and restore saves the app's own records, never your videos. API keys are included only if you tick them. A restore is checked and reviewed first, and saves the current state so it can be undone.
-- **Keyboard review.** **Commands** (or `?`) opens a palette. `j`/`k` move between cards, `a` accepts, `x` leaves a file out and `p` marks it for later. Keys can be changed, and they never fire while you type.
-- **Retry failed lookups.** A lookup that failed (key rejected, rate limited, request refused, network) says so on its row, and **Retry** asks again for just those files. Providers share one request budget, set per provider in Settings, and a "slow down" answer is waited out instead of failing the batch.
-
-**Safer with your files:**
-- Duplicate cleanup checks the whole file, not a sample, before anything is deleted or linked.
-- A failed rename or remux never overwrites the original, and a successful remux keeps the file's permissions. A remux now keeps every stream.
-- Undo acts only on the file the operation produced, and NFO and image rewrites are part of what it can undo.
-- An interrupted operation is recorded and reported on the next start, file by file. Startup cleanup only removes the app's own work files.
-- Smart tagging no longer changes hardlinked originals or other tags in an MKV.
-- A container that cannot be tagged says so, instead of reporting success.
-- A file replaced on disk loses its old match and trust, and a re-match no longer carries an approval to a different scene.
-
-**Also:**
-- Match results appear in their cards as they arrive. Running work no longer looks finished when polling hiccups, and duplicate analysis no longer blocks the app on large libraries.
-- Fingerprint badges say whether a hit was exact, perceptual or ambiguous.
-- Poster downloads refuse local-network addresses. The desktop updater installs only an update whose SHA-256 matches the release.
-- Dialogs and the folder picker work fully from the keyboard, and the editor and error messages follow your language.
-- Each build records the exact tool versions it ships (`/api/tools`). The documented Docker, backup and restore examples are now tested.
 
 See the [releases page](https://github.com/aiulian25/adult-media-manager/releases) for full notes on every version.
 
@@ -205,10 +185,10 @@ No Docker required. Ships a self-contained Python 3.12 runtime — no system Pyt
 
 ### AppImage (recommended — no root required)
 
-1. Download `Adult.Media.Manager-1.13.1.AppImage`
+1. Download `Adult.Media.Manager-1.14.0.AppImage`
 2. Make it executable:
    ```bash
-   chmod +x Adult.Media.Manager-1.13.1.AppImage
+   chmod +x Adult.Media.Manager-1.14.0.AppImage
    ```
 3. Double-click it (or run it from the terminal)
 
@@ -224,7 +204,7 @@ From that point, launch it from your application menu. The original downloaded f
 ### .deb Package (Debian / Ubuntu / Mint)
 
 ```bash
-sudo apt install ./adult-media-manager_1.13.1_amd64.deb
+sudo apt install ./adult-media-manager_1.14.0_amd64.deb
 ```
 
 Launch **Adult Media Manager** from your application menu, or:
@@ -238,7 +218,7 @@ Launch **Adult Media Manager** from your application menu, or:
 Requires [RPM Fusion](https://rpmfusion.org/) enabled for the `ffmpeg` / `mkvtoolnix` media tools (used as fallback — the package also ships its own bundled copies):
 
 ```bash
-sudo dnf install ./adult-media-manager-1.13.1.x86_64.rpm
+sudo dnf install ./adult-media-manager-1.14.0.x86_64.rpm
 ```
 
 Remove with `sudo dnf remove adult-media-manager`.
