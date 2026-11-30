@@ -78,6 +78,24 @@ Clean, flat interface with a live naming-template preview and three built-in the
 
 ---
 
+## What's New in v1.14.1
+
+This release fixes everything an independent security audit of v1.14.0 found.
+
+- **Two serious holes are closed.** A studio or tag name sent by a provider could run code in the manual editor, and a tampered backup could make Undo copy, then delete, files outside your media folders. Provider text is now always shown as text, the page refuses inline scripts, and Undo only restores the app's own copies.
+- **Backups are signed.** Restoring one made by v1.14.0 or earlier, made on another install, or edited asks you to confirm you trust it first.
+- **If you set `AMM_API_TOKEN`, sign in once more after upgrading.** Sign-ins are now kept on the server and last 30 days, and ten wrong tokens in ten minutes earn a short wait.
+- **File names keep what the provider wrote.** A `/` in a title becomes `-` instead of making a folder ("24/7 Party" → "24-7 Party"), "Wait... What?" keeps its dots, a date that comes with a time gives just the day, and invisible characters that could disguise a name are removed.
+- **Sidecars stay with the right video.** Renaming `Scene.mp4` no longer takes `Scene - Extended.srt` along.
+- **Case-only renames work on network shares.** On SMB, exFAT or macOS shares, renaming `scene.mp4` to `Scene.mp4` renames it in place instead of creating `Scene (2).mp4`, and Undo works.
+- **A damaged history or settings file is kept, not overwritten.** It's copied aside before anything replaces it, and the page tells you once where it went. An unknown field no longer erases the undo history.
+- **Commas in names are fine.** Folders and files with commas can be scanned, including from the watch inbox, which used to skip them.
+- **"High" means high.** A match that rests on little evidence, such as the title and duration alone, now shows Medium. Impossible dates in file names are ignored, two-digit years land in the right century, and a provider without a studio no longer counts against a match.
+- **The go-to-top button can be clicked again.** The Resume banner and toasts used to cover it; they now stack above it.
+- **Also:** NFOs stay valid when a provider's text holds stray control characters; settings and backups, which hold your API keys, are readable by their owner only; the desktop window opens only the app's own pages; FFmpeg only opens local files; and a folder swapped for a link in the middle of a rename or undo can't redirect it.
+
+---
+
 ## What's New in v1.14.0
 
 - **Posters download again.** Since v1.13.0, every poster from StashDB failed in Docker with "the server could not be reached": the app tried only the site's IPv6 address, which Docker's default network can't reach. It now tries each address in turn. Files organized since then have no poster; **Poster only** below fills them in.
@@ -88,18 +106,6 @@ Clean, flat interface with a live naming-template preview and three built-in the
 - **A saved file isn't renamed twice by accident.** After a manual save the list ticked that file again, so the next Rename rewrote its metadata a second time (a full rewrite in Remux mode). Files saved in the editor now start unticked.
 - **"Will be skipped" was wrong.** A file whose name doesn't change still gets its metadata; only the move is skipped. The card now says "Name unchanged — metadata still written".
 - **The Resume banner goes away.** After resuming an interrupted batch of 20 files or fewer, the banner came back as if nothing had run.
-
----
-
-## What's New in v1.13.1
-
-- **`.ts` videos work again.** The FFmpeg bundled since v1.12.15 (7.0.2) crashed reading MPEG-TS files, so `.ts` videos couldn't be probed, fingerprinted or remuxed in Docker or the desktop apps. Every build now ships FFmpeg 8.1.3 (BtbN's GPL build, pinned by checksum), and the same binary runs on all four targets as before.
-- **Desktop packages now need glibc 2.28 or newer** — Debian 10, Ubuntu 18.10, Fedora 29, RHEL 8 or later. The new FFmpeg uses the system's C library, where the old one carried its own.
-- **The rename preview is now exactly what runs.** A batch keeps the conflict policy (Auto-number, Skip existing, Fail) it was previewed with in every chunk, even if you change the toolbar while the preview is open, and a resumed batch keeps the one it started with. Before, the preview always assumed Auto-number, and later chunks used whatever the toolbar said at the time.
-- **"Fail" shows up in the preview.** A target that already exists is reported there, instead of the preview saying the file would move and the rename then refusing it.
-- **Max performers applies everywhere.** The toolbar's example name and a manual save's rename now use it, like the match cards and the batch rename already did.
-- **No more made-up file names.** A template whose file-name part comes out empty — `***`, `{site}/{scene}` without a scene title, `{performers} - {scene}` with nothing to fill it — used to give the file a random `unmatched_…` name (a different one in the preview and the rename) or a hidden `.mp4`. Now the file is left where it is and the row says why. A manual save still saves the metadata. Files named that way by earlier versions are not touched.
-- **A slow preview never overwrites a newer one.** Typing a template quickly could leave the toolbar example or the match cards showing the name for what you had typed before.
 
 See the [releases page](https://github.com/aiulian25/adult-media-manager/releases) for full notes on every version.
 
@@ -185,10 +191,10 @@ No Docker required. Ships a self-contained Python 3.12 runtime — no system Pyt
 
 ### AppImage (recommended — no root required)
 
-1. Download `Adult.Media.Manager-1.14.0.AppImage`
+1. Download `Adult.Media.Manager-1.14.1.AppImage`
 2. Make it executable:
    ```bash
-   chmod +x Adult.Media.Manager-1.14.0.AppImage
+   chmod +x Adult.Media.Manager-1.14.1.AppImage
    ```
 3. Double-click it (or run it from the terminal)
 
@@ -204,7 +210,7 @@ From that point, launch it from your application menu. The original downloaded f
 ### .deb Package (Debian / Ubuntu / Mint)
 
 ```bash
-sudo apt install ./adult-media-manager_1.14.0_amd64.deb
+sudo apt install ./adult-media-manager_1.14.1_amd64.deb
 ```
 
 Launch **Adult Media Manager** from your application menu, or:
@@ -218,7 +224,7 @@ Launch **Adult Media Manager** from your application menu, or:
 Requires [RPM Fusion](https://rpmfusion.org/) enabled for the `ffmpeg` / `mkvtoolnix` media tools (used as fallback — the package also ships its own bundled copies):
 
 ```bash
-sudo dnf install ./adult-media-manager-1.14.0.x86_64.rpm
+sudo dnf install ./adult-media-manager-1.14.1.x86_64.rpm
 ```
 
 Remove with `sudo dnf remove adult-media-manager`.
