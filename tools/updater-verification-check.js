@@ -112,7 +112,8 @@ function loadUpdateHandlers(asset, downloadsFolder) {
         shell: { showItemInFolder() {} },
         spawn: (...command) => { installs.push(command); throw new Error('no package manager here'); },
         detectPackageType: () => 'deb', checkInstalledVersionChanged() {},
-        PORT: 8899, API_TOKEN: 'token', API_TOKEN_HEADER: 'x-token', mainWindow: null,
+        PORT: 8899, backendOrigin: () => 'http://127.0.0.1:8899',
+        API_TOKEN: 'token', API_TOKEN_HEADER: 'x-token', mainWindow: null,
         pickAsset: updater.pickAsset, downloadAsset: updater.downloadAsset, verifyFile: updater.verifyFile,
         UNVERIFIABLE: updater.UNVERIFIABLE,
     };

@@ -217,7 +217,7 @@ function buildExtraRoots() {
 
 function protectBackendRequests(session) {
     session.webRequest.onBeforeSendHeaders(
-        { urls: [`http://127.0.0.1:${PORT}/*`] },
+        { urls: [`${backendOrigin()}/*`] },
         (details, callback) => {
             details.requestHeaders[API_TOKEN_HEADER] = API_TOKEN;
             callback({ requestHeaders: details.requestHeaders });
@@ -377,7 +377,7 @@ function waitForServer(timeout = 25000) {
     return new Promise((resolve, reject) => {
         const deadline = Date.now() + timeout;
         const check = () => {
-            http.get(`http://127.0.0.1:${PORT}/api/health`, res => resolve())
+            http.get(`${backendOrigin()}/api/health`, res => resolve())
                 .on("error", () => {
                     if (Date.now() >= deadline) {
                         reject(new Error(`AMM server did not start within ${timeout / 1000}s`));
@@ -527,7 +527,7 @@ ipcMain.handle("update:download", async (evt) => {
     try {
         // Ask our own backend (cached GitHub check) — never the renderer.
         const info = await new Promise((resolve, reject) => {
-            http.get(`http://127.0.0.1:${PORT}/api/version`,
+            http.get(`${backendOrigin()}/api/version`,
                      { headers: { [API_TOKEN_HEADER]: API_TOKEN } }, res => {
                 let body = "";
                 res.on("data", d => { body += d; });
@@ -828,16 +828,23 @@ async function startApp() {
     }
 
     protectBackendRequests(mainWindow.webContents.session);
-    mainWindow.loadURL(`http://127.0.0.1:${PORT}`);
+    mainWindow.loadURL(backendOrigin());
 
-    // Open external links (e.g. theporndb.net) in the system browser
+    // Only the backend's own pages open in the app; external links (e.g.
+    // theporndb.net) go to the system browser. Compared by exact origin: a prefix
+    // test also admitted http://localhost.example or http://127.0.0.1@example (A15).
     mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-        if (url.startsWith("http://127.0.0.1") || url.startsWith("http://localhost")) {
-            return { action: "allow" };
-        }
-        shell.openExternal(url);
+        if (isBackendUrl(url)) return { action: "allow" };
+        openInSystemBrowser(url);
         return { action: "deny" };
     });
+    const keepToBackend = (event, url) => {
+        if (isBackendUrl(url)) return;
+        event.preventDefault();
+        openInSystemBrowser(url);
+    };
+    mainWindow.webContents.on("will-navigate", keepToBackend);
+    mainWindow.webContents.on("will-redirect", keepToBackend);
 
     mainWindow.on("closed", () => { mainWindow = null; });
 
@@ -846,6 +853,30 @@ async function startApp() {
     // unattended upgrades. Cheap — one small file read per check.
     mainWindow.on("focus", checkInstalledVersionChanged);
     setInterval(checkInstalledVersionChanged, 60_000);
+}
+
+// Links the system browser may be asked to open. Anything else (file:, smb:,
+// custom app schemes) could start a local program, so it is not passed on.
+const SYSTEM_BROWSER_PROTOCOLS = new Set(["https:", "http:"]);
+
+function backendOrigin() {
+    return `http://127.0.0.1:${PORT}`;
+}
+
+function parsedUrl(url) {
+    try {
+        return new URL(url);
+    } catch {
+        return null;
+    }
+}
+
+function isBackendUrl(url) {
+    return parsedUrl(url)?.origin === backendOrigin();
+}
+
+function openInSystemBrowser(url) {
+    if (SYSTEM_BROWSER_PROTOCOLS.has(parsedUrl(url)?.protocol)) shell.openExternal(url);
 }
 
 function killPython() {
