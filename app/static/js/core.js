@@ -840,19 +840,6 @@ document.addEventListener('DOMContentLoaded', async () => {
     _reportInterruptedOperations();
 });
 
-/**
- * (Re)build the "a previous rename was interrupted" banner.
- *
- * Idempotent and safe to call repeatedly: it removes any banner it drew before,
- * so it doubles as the refresh hook. _finishEmbedPolling calls it when a job
- * ends, which is what turns a waiting Resume back into an offer without the
- * user having to reload.
- *
- * Resume re-submits the queued operations, so it must never run while files are
- * already being written. Rather than hiding the banner in that case — which
- * would leave the user with no idea the queue still exists — the offer is shown
- * disabled and says what it is waiting for.
- */
 async function _reportInterruptedOperations() {
     const res = await fetch('/api/operations/interrupted').catch(() => null);
     if (!res || !res.ok) return;
@@ -878,6 +865,22 @@ async function _reportInterruptedOperations() {
     await fetch('/api/operations/interrupted/acknowledge', { method: 'POST' }).catch(() => null);
 }
 
+// Toasts stack above the banner by this much (see .toast-container in style.css).
+const RESUME_BANNER_HEIGHT_PROPERTY = '--resume-banner-height';
+
+/**
+ * (Re)build the "a previous rename was interrupted" banner.
+ *
+ * Idempotent and safe to call repeatedly: it removes any banner it drew before,
+ * so it doubles as the refresh hook. _finishEmbedPolling calls it when a job
+ * ends, which is what turns a waiting Resume back into an offer without the
+ * user having to reload.
+ *
+ * Resume re-submits the queued operations, so it must never run while files are
+ * already being written. Rather than hiding the banner in that case — which
+ * would leave the user with no idea the queue still exists — the offer is shown
+ * disabled and says what it is waiting for.
+ */
 function _showResumeBanner() {
     document.getElementById('resume-banner')?.remove();
 
@@ -886,11 +889,7 @@ function _showResumeBanner() {
 
     const banner = document.createElement('div');
     banner.id = 'resume-banner';
-    banner.style.cssText =
-        'position:fixed;bottom:1rem;right:1rem;z-index:9999;' +
-        'background:rgba(30,30,40,.95);border:1px solid var(--accent,#7f5af0);' +
-        'border-radius:12px;padding:1rem 1.2rem;max-width:340px;font-size:.85rem;' +
-        'box-shadow:0 4px 20px rgba(0,0,0,.5);color:var(--text,#fff)';
+    banner.className = 'resume-banner';
 
     const count = savedQueue.operations.length;
     const msg = document.createElement('p');
@@ -952,6 +951,7 @@ function _showResumeBanner() {
     banner.insertBefore(msg, banner.firstChild);
     banner.appendChild(btnRow);
     document.body.appendChild(banner);
+    document.documentElement.style.setProperty(RESUME_BANNER_HEIGHT_PROPERTY, `${banner.offsetHeight}px`);
 }
 
 // ═══ Settings (language + theme + API keys) ═══

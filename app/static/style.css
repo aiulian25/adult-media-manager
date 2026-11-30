@@ -19,6 +19,14 @@
     --layer-toast: 10000;
     --layer-confirm: calc(var(--layer-toast) + 1);
 
+    /* The bottom-right corner, bottom up: the go-to-top button, the Resume banner,
+       then toasts. --resume-banner-height is set when the banner is drawn. */
+    --corner-inset: 24px;
+    --go-to-top-size: 44px;
+    --corner-stack-gap: 12px;
+    --corner-stack-base: calc(var(--corner-inset) + var(--go-to-top-size) + var(--corner-stack-gap));
+    --resume-banner-height: 0px;
+
     /* Accent (Legacy = brand purple) */
     --primary: #b24bf3;
     --primary-dark: #8e2de2;
@@ -628,11 +636,11 @@ input.input-error {
 /* ═══ Go-to-top button ═══ */
 .go-to-top {
     position: fixed;
-    right: 24px;
-    bottom: 24px;
+    right: var(--corner-inset);
+    bottom: var(--corner-inset);
     z-index: 1500;
-    width: 44px;
-    height: 44px;
+    width: var(--go-to-top-size);
+    height: var(--go-to-top-size);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -655,6 +663,22 @@ input.input-error {
 .go-to-top:hover {
     opacity: 1;
     box-shadow: 0 8px 26px rgba(0, 0, 0, 0.45);
+}
+
+/* Offers an interrupted rename. It sits above the go-to-top button, never over it. */
+.resume-banner {
+    position: fixed;
+    right: var(--corner-inset);
+    bottom: var(--corner-stack-base);
+    z-index: 9999;
+    max-width: 340px;
+    padding: 1rem 1.2rem;
+    border: 1px solid var(--accent, #7f5af0);
+    border-radius: 12px;
+    background: rgba(30, 30, 40, .95);
+    box-shadow: 0 4px 20px rgba(0, 0, 0, .5);
+    color: var(--text, #fff);
+    font-size: .85rem;
 }
 
 .welcome-message {
@@ -1485,13 +1509,22 @@ input.input-error {
 /* ═══ Toast Notifications ═══ */
 .toast-container {
     position: fixed;
-    bottom: 24px;
-    right: 24px;
+    bottom: var(--corner-stack-base);
+    right: var(--corner-inset);
     z-index: var(--layer-toast);
     display: flex;
     flex-direction: column;
     gap: 10px;
     pointer-events: none;
+}
+
+body:has(#resume-banner) .toast-container {
+    bottom: calc(var(--corner-stack-base) + var(--resume-banner-height) + var(--corner-stack-gap));
+}
+/* A dialog covers the corner, so toasts sit low again, clear of the dialog's buttons.
+   The id outranks the banner rule above. */
+body:has(.modal:not(.hidden)) #toast-container {
+    bottom: var(--corner-inset);
 }
 
 .toast {

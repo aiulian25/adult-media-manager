@@ -20,6 +20,9 @@
  *
  * A cascade collision is invisible in source review and obvious in a rendered
  * box. These assertions read the rendered box.
+ *
+ * The same goes for floating controls in one corner: the interrupted-rename
+ * banner and toasts were drawn over the go-to-top button, so it couldn't be clicked.
  */
 
 const URL = process.env.AMM_URL || 'http://127.0.0.1:8000';
@@ -97,6 +100,47 @@ const check = (ok, message) => { if (!ok) failures.push(message); };
                     `fill ${(fill * 100).toFixed(0)}%  flex ${m.flex}`);
     }
 
+    // The go-to-top button, the Resume banner and toasts share the bottom-right
+    // corner; none may cover another. Toasts are measured once their slide-in ends.
+    const TOAST_SETTLE_MS = 600;
+    const box = async selector => page.$eval(selector, node => {
+        const r = node.getBoundingClientRect();
+        return { top: r.top, bottom: r.bottom, left: r.left, right: r.right };
+    });
+    const overlaps = (a, b) => a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+    const showToast = async title => {
+        await page.evaluate(text => {
+            document.getElementById('toast-container').replaceChildren();
+            showToast(text, 'A message long enough to wrap onto a second line in the toast.', 'info', 60000);
+        }, title);
+        await new Promise(resolve => setTimeout(resolve, TOAST_SETTLE_MS));
+        return box('#toast-container .toast');
+    };
+    await page.evaluate(() => {
+        document.body.style.minHeight = '5000px';
+        window.scrollTo(0, 2000);
+        window.dispatchEvent(new Event('scroll'));
+    });
+    const button = await box('#go-to-top');
+    const alone = await showToast('Without the banner');
+    check(!overlaps(alone, button), `a toast (bottom ${alone.bottom.toFixed(0)}px) covers the go-to-top button ` +
+                                    `(top ${button.top.toFixed(0)}px)`);
+
+    await page.evaluate(() => {
+        localStorage.setItem(RENAME_QUEUE_KEY, JSON.stringify({
+            operations: [{ old_path: '/synthetic/Left.mp4' }], actionType: 'move' }));
+        _showResumeBanner();
+        localStorage.removeItem(RENAME_QUEUE_KEY);
+    });
+    const banner = await box('#resume-banner');
+    const toast = await showToast('With the banner');
+    check(!overlaps(banner, button), `the Resume banner (bottom ${banner.bottom.toFixed(0)}px) covers the go-to-top ` +
+                                     `button (top ${button.top.toFixed(0)}px)`);
+    check(!overlaps(toast, banner), `a toast (bottom ${toast.bottom.toFixed(0)}px) covers the Resume banner ` +
+                                    `(top ${banner.top.toFixed(0)}px)`);
+    console.log(`  corner    go-to-top top ${button.top.toFixed(0)}px  banner ${banner.top.toFixed(0)}–` +
+                `${banner.bottom.toFixed(0)}px  toast bottom ${toast.bottom.toFixed(0)}px (${alone.bottom.toFixed(0)}px alone)`);
+
     await browser.close();
 
     if (failures.length) {
@@ -104,7 +148,7 @@ const check = (ok, message) => { if (!ok) failures.push(message); };
         failures.forEach(f => console.error('  ✗ ' + f));
         process.exit(1);
     }
-    console.log('\nOK — all icon buttons are square, filled and unshrinkable.');
+    console.log('\nOK — all icon buttons are square, filled and unshrinkable, and the corner controls do not overlap.');
 })().catch(err => {
     console.error('ERROR: ' + err.message);
     process.exit(1);
