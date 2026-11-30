@@ -490,21 +490,19 @@ function filterTagSuggestions(query) {
             (q === '' || t.toLowerCase().includes(q))
         ).slice(0, 20);
 
-        const items = [...matches];
-        let html = items.map(t =>
-            `<li onclick="pickTag('${t.replace(/'/g, "\\'")}')">${t}</li>`
-        ).join('');
+        const items = matches.map(tag => _suggestionItem([tag], () => pickTag(tag)));
 
         // If the typed text isn't in the list, offer to create it
         const exact = q && !allTags.some(t => t.toLowerCase() === q) && !manualTags.some(t => t.toLowerCase() === q);
         if (exact) {
             const newTag = query.trim();
-            html += `<li class="tag-create-new" onclick="pickTag('${newTag.replace(/'/g, "\\'")}')">➕ Create "<strong>${newTag}</strong>"</li>`;
+            items.push(_suggestionItem([t('manual.tag_create', { tag: newTag })], () => pickTag(newTag),
+                                       'tag-create-new'));
         }
 
-        if (!html) { ul.style.display = 'none'; return; }
+        if (!items.length) { ul.style.display = 'none'; return; }
 
-        ul.innerHTML = html;
+        ul.replaceChildren(...items);
         _positionDropdown(ul, input);
         ul.style.display = 'block';
     });
@@ -525,6 +523,16 @@ function pickTag(tag) {
             body: JSON.stringify({tag})
         }).then(() => { allTags = []; });
     }
+}
+
+/** One suggestion row. Site, network and tag names come from providers and users, so
+ *  they go in as text, never as markup (A13). */
+function _suggestionItem(label, onPick, className = '') {
+    const item = document.createElement('li');
+    if (className) item.className = className;
+    item.append(...label);
+    item.addEventListener('click', onPick);
+    return item;
 }
 
 // ─── Site autocomplete ───
@@ -554,13 +562,17 @@ async function searchSiteSuggestions(query) {
         
         if (!sites.length) { ul.style.display = 'none'; return; }
         
-        ul.innerHTML = sites.map(s => {
-            const network = (typeof s.network === 'string') ? s.network : (s.network && s.network.name) || '';
-            const label = network ? `${s.name} <span style="opacity:.6;font-size:11px;">(${network})</span>` : s.name;
-            const safeName = s.name.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
-            const safeNet = network.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
-            return `<li onclick="pickSite('${safeName}', '${safeNet}')">${label}</li>`;
-        }).join('');
+        ul.replaceChildren(...sites.map(site => {
+            const network = (typeof site.network === 'string') ? site.network : (site.network && site.network.name) || '';
+            const label = [site.name];
+            if (network) {
+                const networkLabel = document.createElement('span');
+                networkLabel.className = 'site-suggestion-network';
+                networkLabel.textContent = `(${network})`;
+                label.push(' ', networkLabel);
+            }
+            return _suggestionItem(label, () => pickSite(site.name, network));
+        }));
         _positionDropdown(ul, input);
         ul.style.display = 'block';
     } catch (_) {
@@ -657,7 +669,7 @@ async function generateThumbnails() {
     const isCurrent = () => generation === _manualEditGeneration;
 
     const grid = document.getElementById('manual-thumbnails-grid');
-    grid.innerHTML = `<div class="thumbnail-loading">${t('thumbnail.generating')}</div>`;
+    grid.innerHTML = `<div class="thumbnail-loading">${escapeHtml(t('thumbnail.generating'))}</div>`;
     
     try {
         const response = await fetch('/api/extract-thumbnails', {
@@ -674,12 +686,14 @@ async function generateThumbnails() {
         
         // Render thumbnails
         grid.innerHTML = data.thumbnails.map((thumb, idx) => `
-            <div class="thumbnail-option" onclick="selectThumbnail(${idx})">
-                <img src="${thumb.data}" alt="${escapeHtml(t('thumbnail.alt', { n: idx + 1 }))}">
-                <div class="timestamp">${formatTimestamp(thumb.timestamp)}</div>
+            <div class="thumbnail-option">
+                <img src="${escapeHtml(thumb.data)}" alt="${escapeHtml(t('thumbnail.alt', { n: idx + 1 }))}">
+                <div class="timestamp">${escapeHtml(formatTimestamp(thumb.timestamp))}</div>
             </div>
         `).join('');
-        
+        grid.querySelectorAll('.thumbnail-option').forEach((option, index) =>
+            option.addEventListener('click', () => selectThumbnail(index)));
+
     } catch (error) {
         if (!isCurrent()) return;
         grid.innerHTML = `<div style="color: var(--error); text-align: center;">${escapeHtml(t('thumbnail.error', { message: error.message }))}</div>`;

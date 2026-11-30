@@ -6,7 +6,10 @@ through untouched:
   Token   With AMM_API_TOKEN set, /api/* needs it, as a header for scripts or as
           the HttpOnly cookie a browser gets from POST /api/session. Desktop builds
           generate one per launch and Electron adds the header itself, so the
-          secret never reaches page code, URLs or localStorage.
+          secret never reaches page code, URLs or localStorage. The cookie holds a
+          random session id; the server keeps its hash, expiry and the token it was
+          issued under, so a session ends on the server, alone (DELETE /api/session)
+          or with every other one when the token changes (A16).
   Origin  A browser on another site must not be able to drive the API, with or
           without a token.
   Host    Without a token, a request naming an unknown domain may be DNS rebinding:
@@ -21,6 +24,8 @@ CORS is not used here: it controls what a page may read, not what the server doe
 import hashlib
 import hmac
 import ipaddress
+import secrets
+import time
 from dataclasses import dataclass, field
 from typing import Optional
 from urllib.parse import urlsplit
@@ -35,7 +40,11 @@ SESSION_PATH = "/api/session"
 PROTECTED_PREFIX = "/api/"
 PUBLIC_API_PATHS = frozenset({"/api/health", SESSION_PATH})
 SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
-_SESSION_KEY_LABEL = b"amm-session-v1"
+_TOKEN_FINGERPRINT_LABEL = b"amm-session-token-v1"
+SESSION_LIFETIME_SECONDS = 30 * 24 * 3600
+_SESSION_ID_BYTES = 32
+# Old sessions go first once this many are kept, so repeated logins can't grow the store.
+_MAX_SESSIONS = 200
 _BEARER_PREFIX = "bearer "
 _LOCAL_SUFFIXES = (".local", ".localhost")
 _HTTP_FORBIDDEN = 403
@@ -57,14 +66,69 @@ def _is_local_style_host(name: str) -> bool:
     return True
 
 
+def _session_key(session_id: str) -> str:
+    """What the store keeps for a session: its hash, so the stored file can't be used as cookies."""
+    return hashlib.sha256(session_id.encode()).hexdigest()
+
+
+def _without_old_sessions(sessions: dict, now: float) -> dict:
+    current = {key: record for key, record in sessions.items() if record.get("expires", 0) >= now}
+    newest = sorted(current, key=lambda key: current[key]["expires"], reverse=True)[:_MAX_SESSIONS - 1]
+    return {key: current[key] for key in newest}
+
+
+class InMemorySessions:
+    """Where sessions live when the app gives the guard no store: until the process ends.
+    The app passes a store saved in its data folder, with the same two methods."""
+
+    def __init__(self):
+        self._sessions: dict = {}
+
+    def get_key(self, key: str):
+        return self._sessions.get(key)
+
+    def mutate(self, change) -> bool:
+        return bool(change(self._sessions))
+
+
 @dataclass
 class ApiGuard:
     token: str = ""
     allowed_hosts: frozenset = field(default_factory=frozenset)
+    # Browser sessions: a store with get_key() and mutate(), like the app's JSON stores.
+    sessions: object = field(default_factory=InMemorySessions)
 
-    def session_value(self) -> str:
-        """What the cookie holds: proves the token was presented without being it."""
-        return hmac.new(self.token.encode(), _SESSION_KEY_LABEL, hashlib.sha256).hexdigest()
+    def _token_fingerprint(self) -> str:
+        return hmac.new(self.token.encode(), _TOKEN_FINGERPRINT_LABEL, hashlib.sha256).hexdigest()
+
+    def issue_session(self, now: Optional[float] = None) -> str:
+        """A new random session id for the cookie: proves the token was presented,
+        without being it, until it expires or is ended."""
+        now = time.time() if now is None else now
+        session_id = secrets.token_urlsafe(_SESSION_ID_BYTES)
+        record = {"expires": now + SESSION_LIFETIME_SECONDS, "token": self._token_fingerprint()}
+
+        def add(sessions: dict) -> bool:
+            kept = _without_old_sessions(sessions, now)
+            sessions.clear()
+            sessions.update(kept)
+            sessions[_session_key(session_id)] = record
+            return True
+        self.sessions.mutate(add)
+        return session_id
+
+    def session_is_valid(self, cookie: str, now: Optional[float] = None) -> bool:
+        if not cookie:
+            return False
+        now = time.time() if now is None else now
+        record = self.sessions.get_key(_session_key(cookie))
+        if not record or record.get("expires", 0) < now:
+            return False
+        return hmac.compare_digest(str(record.get("token", "")), self._token_fingerprint())
+
+    def end_session(self, cookie: str) -> None:
+        if cookie:
+            self.sessions.mutate(lambda sessions: sessions.pop(_session_key(cookie), None) is not None)
 
     def token_matches(self, candidate: str) -> bool:
         return hmac.compare_digest(candidate.encode(), self.token.encode())
@@ -76,8 +140,7 @@ class ApiGuard:
             presented = authorization[len(_BEARER_PREFIX):]
         if presented and self.token_matches(presented):
             return True
-        cookie = cookie_parser(headers.get("cookie", "")).get(SESSION_COOKIE, "")
-        return hmac.compare_digest(cookie.encode(), self.session_value().encode())
+        return self.session_is_valid(cookie_parser(headers.get("cookie", "")).get(SESSION_COOKIE, ""))
 
     def _origin_allowed(self, headers: Headers) -> bool:
         origin = headers.get("origin")

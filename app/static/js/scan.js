@@ -58,7 +58,7 @@ async function scanFolder() {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
-                path,
+                ...scanTargets(),
                 recursive: recursive.checked,
                 skip_organized: skipOrganized ? skipOrganized.checked : false,
                 include_hidden: document.getElementById('include-hidden')?.checked || false,

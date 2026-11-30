@@ -36,6 +36,44 @@ class FormatterTest(unittest.TestCase):
         self.assertEqual(build_new_path(self.original, "{site}/{scene}", bindings),
                          build_new_path(self.original, "{site}/{scene}", bindings))
 
+    def test_a_slash_in_provider_text_is_part_of_the_name(self):
+        """A02: only a "/" written in the template makes a folder."""
+        for title, name in (("24/7 Party", "Ann - 24-7 Party (Studio).mp4"),
+                            ("Part 1/2", "Ann - Part 1-2 (Studio).mp4"),
+                            ("../../etc/passwd", "Ann - ..-..-etc-passwd (Studio).mp4")):
+            with self.subTest(title=title):
+                path = build_new_path(self.original, "{performer} - {scene} ({site})",
+                                      {"scene": title, "site": "Studio", "performers": ["Ann"]})
+                self.assertEqual(path, self.original.parent / name)
+        self.assertEqual(build_new_path(self.original, "{site}/{scene}", {"site": "AC/DC", "scene": "Live"}),
+                         Path("/media/AC-DC/Live.mp4"), "the template's own slash still makes the folder")
+
+    def test_a_date_with_a_time_names_the_day(self):
+        """A03: {date} and its parts ignore a time the provider sent along."""
+        path = build_new_path(self.original, "{date} {day} {scene}", {"scene": "S", "date": "2023-07-28T10:00:00"})
+        self.assertEqual(path.name, "2023-07-28 28 S.mp4")
+
+    def test_provider_text_keeps_its_own_punctuation(self):
+        """A05: only separators that empty variables leave behind are tidied."""
+        name = lambda template, **bindings: build_new_path(self.original, template, bindings).name  # noqa: E731
+        self.assertEqual(name("{performer} - {scene} ({site})", performers=["Ann"], scene="Wait... A -- B", site=""),
+                         "Ann - Wait... A -- B.mp4")
+        self.assertEqual(name("{site}.{code}.{scene}", site="Site", code="", scene="Scene"), "Site.Scene.mp4")
+        self.assertEqual(name("{performer} - {site} - {scene}", performers=["Ann"], site="", scene="S"), "Ann - S.mp4")
+
+    def test_invisible_formatting_characters_are_removed(self):
+        """A06: bidirectional controls, zero-width spaces and the like disguise a name."""
+        for scene, shown in (("harmless\u202egpj.exe", "harmlessgpj.exe"), ("Ann\u200bBea", "AnnBea"),
+                             ("\ufeffScene", "Scene"), ("Sce\u00adne", "Scene")):
+            with self.subTest(scene=repr(scene)):
+                self.assertEqual(build_new_path(self.original, "{scene}", {"scene": scene}).name, f"{shown}.mp4")
+
+    def test_joiners_that_emoji_and_scripts_need_are_kept(self):
+        for scene in ("Couple \U0001F469\u200d\u2764\ufe0f\u200d\U0001F468", "\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645",
+                      "Flag \U0001F3F4\U000E0067\U000E0062\U000E0073\U000E0063\U000E0074\U000E007F"):
+            with self.subTest(scene=repr(scene)):
+                self.assertEqual(build_new_path(self.original, "{scene}", {"scene": scene}).name, f"{scene}.mp4")
+
     def test_an_empty_folder_part_is_skipped_and_other_scripts_count(self):
         self.assertEqual(build_new_path(self.original, "{site}/{scene}", {"site": "", "scene": "Title"}),
                          Path("/media/Title.mp4"))

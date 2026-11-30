@@ -436,15 +436,31 @@ async function writeAllNfos() {
     setTimeout(() => { statusBar.classList.add('hidden'); progressFill.style.width = '0%'; }, 3000);
 }
 
+const CONFIDENCE_HIGH_MIN = 80;
+const CONFIDENCE_MEDIUM_MIN = 50;
+// Categories whose evidence is enough for a card to be labelled High.
+const HIGH_BAND_CATEGORIES = ['high', 'confirmed'];
+
 /**
  * Classify a 0–100 confidence into a band for human-readable interpretation.
  * Returns { key, label, cls } where cls drives the colour (CSS) and label is
  * localised. Bands: High ≥ 80, Medium 50–79, Low < 50.
  */
 function _confidenceBand(pct) {
-    if (pct >= 80) return { key: 'high',   label: t('match.band_high'),   cls: 'conf-high' };
-    if (pct >= 50) return { key: 'medium', label: t('match.band_medium'), cls: 'conf-medium' };
+    if (pct >= CONFIDENCE_HIGH_MIN) return { key: 'high',   label: t('match.band_high'),   cls: 'conf-high' };
+    if (pct >= CONFIDENCE_MEDIUM_MIN) return { key: 'medium', label: t('match.band_medium'), cls: 'conf-medium' };
     return { key: 'low', label: t('match.band_low'), cls: 'conf-low' };
+}
+
+/**
+ * The band a match card shows (A09). A high score on little evidence, or one the
+ * review filter still sends for a look, is shown as Medium, so the label agrees
+ * with the filters and with Select high-confidence. The percentage is unchanged.
+ */
+function _cardBand(result) {
+    const enoughEvidence = HIGH_BAND_CATEGORIES.includes(_matchCategory(result));
+    const shown = enoughEvidence ? result.confidence : Math.min(result.confidence, CONFIDENCE_HIGH_MIN - 1);
+    return _confidenceBand(shown);
 }
 
 /**
@@ -455,7 +471,7 @@ function _matchBadge(result) {
     // Compact rail: icon-only pills; the label + hint live in the tooltip
     // (and aria-label) so nothing is lost for screen readers.
     const mk = (cls, icon, label, hint) =>
-        `<span class="${cls}" role="img" aria-label="${escapeHtml(label)}" title="${escapeHtml(label)} — ${escapeHtml(hint)}">${icon}</span>`;
+        `<span class="${escapeHtml(cls)}" role="img" aria-label="${escapeHtml(label)}" title="${escapeHtml(label)} — ${escapeHtml(hint)}">${escapeHtml(icon)}</span>`;
     if (result.user_confirmed) {
         return mk('conf-verified', '★', t('match.confirmed'), t('match.confirmed_hint'));
     }
@@ -679,7 +695,7 @@ function _buildMatchRow({ result, index }) {
         `${t('match.original_label')}: ${orig.filename || ''}${tech ? ' · ' + tech : ''}`;
 
     // Confidence: badge slot + band + bar + evidence note
-    const band = _confidenceBand(result.confidence);
+    const band = _cardBand(result);
     const later = result.postponed
         ? `<span class="conf-later">${escapeHtml(t('commands.later_badge'))}</span>` : '';
     const badgeHtml = _matchBadge(result) + _mergeBadge(result) + later;
@@ -1162,30 +1178,41 @@ function _matchCategory(result) {
     if (result.match_method === 'fingerprint') return 'high';  // one hit, nothing against it
     const lowCoverage =
         typeof result.coverage === 'number' && result.coverage < MATCH_REVIEW_COVERAGE_MIN;
-    if (result.confidence >= 80 && !lowCoverage) return 'high';
+    if (result.confidence >= CONFIDENCE_HIGH_MIN && !lowCoverage) return 'high';
     return 'review';
 }
 
 /** Build the review/category filter bar (select + batch action). */
 function _matchFilterBarHtml(counts) {
-    const opt = (val, key) =>
-        `<option value="${val}" ${matchFilter === val ? 'selected' : ''}>${
+    const optionHtml = (val, key) =>
+        `<option value="${escapeHtml(val)}" ${matchFilter === val ? 'selected' : ''}>${
             escapeHtml(t(key, { n: counts[val] }))
         }</option>`;
     return `
         <div class="match-filter-bar">
             <label class="match-filter-label" for="match-filter">${escapeHtml(t('match.filter_label'))}</label>
-            <select id="match-filter" class="glass-select" onchange="setMatchFilter(this.value)"
+            <select id="match-filter" class="glass-select"
                     title="${escapeHtml(t('match.review_hint'))}">
-                ${opt('all', 'match.filter_all')}
-                ${opt('review', 'match.filter_review')}
-                ${opt('high', 'match.filter_high')}
-                ${opt('confirmed', 'match.filter_confirmed')}
-                ${opt('unmatched', 'match.filter_unmatched')}
+                ${optionHtml('all', 'match.filter_all')}
+                ${optionHtml('review', 'match.filter_review')}
+                ${optionHtml('high', 'match.filter_high')}
+                ${optionHtml('confirmed', 'match.filter_confirmed')}
+                ${optionHtml('unmatched', 'match.filter_unmatched')}
             </select>
-            <button class="glass-btn match-selecthigh-btn" onclick="selectHighConfidence()"
+            <button class="glass-btn match-selecthigh-btn" id="select-high-btn"
                     title="${escapeHtml(t('match.select_high_hint'))}">⚡ ${escapeHtml(t('match.select_high'))}</button>
         </div>`;
+}
+
+/** The header's controls. Wired here because the page's CSP blocks inline handlers (A13). */
+function _bindMatchHeader() {
+    const bind = (id, event, handler) => document.getElementById(id)?.addEventListener(event, handler);
+    bind('select-all-matches', 'change', event => toggleSelectAllMatches(event.target.checked));
+    bind('write-all-nfo-btn', 'click', () => writeAllNfos());
+    bind('patch-open-btn', 'click', () => openPatchModal());
+    bind('retry-failed-btn', 'click', () => retryFailedLookups());
+    bind('match-filter', 'change', event => setMatchFilter(event.target.value));
+    bind('select-high-btn', 'click', () => selectHighConfidence());
 }
 
 function displayMatches(resetSelection = true) {
@@ -1210,17 +1237,17 @@ function displayMatches(resetSelection = true) {
         <div class="glass-panel match-header-panel">
             <div class="selection-header">
                 <label class="select-all-label">
-                    <input type="checkbox" id="select-all-matches" ${matchedCount > 0 ? 'checked' : ''}
-                           onchange="toggleSelectAllMatches(this.checked)">
+                    <input type="checkbox" id="select-all-matches" ${matchedCount > 0 ? 'checked' : ''}>
                     <span>${escapeHtml(t('match.select_all'))}</span>
                 </label>
                 <h3>${escapeHtml(t('match.matched_scenes'))} &nbsp;<span class="selection-count" id="match-sel-count">${matchedCount}</span> / ${matchedResults.length} selected</h3>
-                <button class="glass-btn match-writeall-btn" id="write-all-nfo-btn" onclick="writeAllNfos()">📄 ${escapeHtml(t('match.write_all_nfos'))}</button>
-                <button class="glass-btn match-writeall-btn" id="patch-open-btn" type="button" onclick="openPatchModal()">${escapeHtml(t('patch.button'))}</button>
-                ${failures ? `<button class="glass-btn match-writeall-btn" id="retry-failed-btn" type="button" onclick="retryFailedLookups()">↻ ${escapeHtml(t('match.retry_failed', { n: failures }))}</button>` : ''}
+                <button class="glass-btn match-writeall-btn" id="write-all-nfo-btn">📄 ${escapeHtml(t('match.write_all_nfos'))}</button>
+                <button class="glass-btn match-writeall-btn" id="patch-open-btn" type="button">${escapeHtml(t('patch.button'))}</button>
+                ${failures ? `<button class="glass-btn match-writeall-btn" id="retry-failed-btn" type="button">↻ ${escapeHtml(t('match.retry_failed', { n: failures }))}</button>` : ''}
             </div>
             ${matchedCount > 0 ? _matchFilterBarHtml(counts) : ''}
         </div>`;
+    _bindMatchHeader();
 
     // Zero-result guidance: a single top-level explanation instead of a wall of
     // red "no match" rows.

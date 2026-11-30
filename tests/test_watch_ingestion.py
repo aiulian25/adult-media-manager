@@ -211,6 +211,14 @@ class ApiTest(unittest.TestCase):
         self.assertTrue(video.exists(), "stopping a watch never touches the files")
         self.assertEqual(self.client.post("/api/watch/roots/remove", json={"path": str(self.root)}).status_code, 404)
 
+    def test_a_folder_planted_outside_the_media_roots_is_never_walked(self):
+        """S3: roots are checked when added, but a restored archive can carry its own."""
+        (self.outside / "private.mp4").write_bytes(b"a")
+        self.store.add_root(str(self.outside), self.outside.stat().st_dev, 0.0)
+        main._poll_watched_folders()
+        main._poll_watched_folders()                       # the second look would admit it
+        self.assertEqual(self.client.get("/api/watch/inbox").json()["items"], [])
+
     def test_without_a_store_the_feature_says_so(self):
         with mock.patch.object(main, "_watch_store", None):
             self.assertEqual(self.client.get("/api/watch").status_code, 503)

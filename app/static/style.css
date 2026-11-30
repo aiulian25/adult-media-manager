@@ -1336,6 +1336,11 @@ input.input-error {
     background: color-mix(in srgb, var(--primary) 22%, transparent);
 }
 
+.site-suggestion-network {
+    opacity: .6;
+    font-size: 11px;
+}
+
 #tag-suggestions li.tag-create-new {
     color: var(--accent-light);
     font-style: italic;

@@ -369,6 +369,31 @@ class RenameCommitTest(Fixture):
         self.assertEqual(self.source.read_bytes(), ORIGINAL)
         self.assertEqual(self.target_directory_names(), [])
 
+    def test_undeletable_source_rolls_back_the_new_link(self):
+        """A07: a same-filesystem move links first, so a refused unlink undoes the link."""
+        real_unlink = Path.unlink
+
+        def refuse_source(path, *args, **kwargs):
+            if path == self.source:
+                raise PermissionError(errno.EACCES, "Permission denied")
+            return real_unlink(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "unlink", refuse_source):
+            result = self.run_action(RenameAction.MOVE)
+        self.assertFalse(result.success)
+        self.assertEqual(self.source.read_bytes(), ORIGINAL)
+        self.assertEqual(os.stat(self.source).st_nlink, 1)
+        self.assertEqual(self.target_directory_names(), [])
+
+    @unittest.skipIf(os.geteuid() == 0, "root ignores directory permissions")
+    def test_real_read_only_source_folder_moves_nothing(self):
+        self.target = self.root / "library" / "renamed.mp4"
+        self.source.parent.chmod(0o555)
+        self.addCleanup(self.source.parent.chmod, 0o755)
+        result = self.run_action(RenameAction.MOVE)
+        self.assertFalse(result.success)
+        self.assertEqual(self.target_directory_names(), [])
+
     @unittest.skipUnless(
         os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK)
         and os.stat("/dev/shm").st_dev != os.stat(tempfile.gettempdir()).st_dev,

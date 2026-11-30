@@ -136,6 +136,7 @@ async function previewRestore(name) {
         _backupElement('p', 'set-hint', t(plan.secrets_included ? 'backup.keys_note_with' : 'backup.keys_note_without')),
     ];
     plan.problems.forEach(problem => parts.push(_backupElement('p', 'field-error', problem)));
+    if (!plan.signed) parts.push(_backupElement('p', 'field-error', t('backup.unsigned')));
     if (plan.roots.length) {
         parts.push(_backupElement('p', 'set-label', t('backup.roots')));
         const roots = _backupElement('ul', 'backup-roots');
@@ -145,7 +146,10 @@ async function previewRestore(name) {
     parts.push(_backupStoreTable(plan.stores));
     if (plan.sidecar_copies) parts.push(_backupElement('p', 'set-hint', t('backup.sidecars', { n: plan.sidecar_copies })));
     if (plan.busy) parts.push(_backupElement('p', 'field-error', t('backup.busy')));
-    const restore = _backupButton(t('backup.restore'), () => showConfirmModal(t('backup.restore_confirm'), () => _restore(name)));
+    // An archive this app didn't sign here is restored only after the user says they trust it.
+    const confirmation = t(plan.signed ? 'backup.restore_confirm' : 'backup.restore_confirm_unsigned');
+    const restore = _backupButton(t('backup.restore'),
+                                  () => showConfirmModal(confirmation, () => _restore(name, !plan.signed)));
     restore.id = 'backup-restore';
     restore.disabled = plan.problems.length > 0 || plan.busy;
     parts.push(restore);
@@ -153,9 +157,9 @@ async function previewRestore(name) {
     panel.hidden = false;
 }
 
-async function _restore(name) {
+async function _restore(name, trustUnsigned) {
     try {
-        const outcome = await _backupPost('/restore', { name });
+        const outcome = await _backupPost('/restore', { name, trust_unsigned: trustUnsigned });
         showToast(t('backup.title'), t('backup.restored', { name: outcome.rollback }), 'success', 8000);
         document.getElementById('backup-preview').hidden = true;
         await Promise.all([refreshBackups(), refreshWatch()]);

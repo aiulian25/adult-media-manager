@@ -9,9 +9,12 @@ from enum import Enum
 from dataclasses import dataclass, field
 from typing import Optional
 
-from app.core.detector import SUBTITLE_EXTENSIONS
+from app.core.detector import SUBTITLE_EXTENSIONS, VIDEO_EXTENSIONS
 from app.core.dedupe import FileIdentity
-from app.core.file_commit import atomic_copy, commit_without_overwrite, move_across_filesystems
+from app.core.file_commit import (
+    atomic_copy, commit_without_overwrite, is_respelling, move_across_filesystems, pinned_entry,
+    pinned_file, rename_respelling,
+)
 from app.core.operations import file_identity
 from app.core.path_policy import FORBIDDEN_MESSAGE
 
@@ -89,7 +92,7 @@ def resolve_collision(
         runs, gives a dry run the same answer as the rename (F18).
     """
     try:
-        if old_path.resolve() == new_path.resolve():
+        if old_path.resolve() == new_path.resolve() or is_respelling(old_path, new_path):
             return new_path, None, False
     except OSError:
         pass
@@ -128,10 +131,10 @@ def execute_rename(
         old_path: Original file path
         new_path: New file path
         action: Type of operation
-        is_allowed: Optional ``Callable[[Path], bool]``. Checked here, immediately
-            before the operation, so a symlink swapped in after the route's own
-            check is still refused. Injected to keep this module free of the
-            deployment-specific allowlist.
+        is_allowed: Optional ``Callable[[Path], bool]``. Checked here, and again on
+            the pinned folders and source file the operation then acts through, so
+            a symlink swapped in after any check can't redirect it (S2). Injected to
+            keep this module free of the deployment-specific allowlist.
         
     Returns:
         RenameResult with operation status
@@ -177,11 +180,17 @@ def execute_rename(
         )
     
     try:
-        # Create parent directory if it doesn't exist
+        # Create parent directory if it doesn't exist.
+        # ponytail: mkdir follows the path, so a folder swapped meanwhile can get an
+        # empty folder made outside; nothing lands there, the pins below refuse it.
         new_path.parent.mkdir(parents=True, exist_ok=True)
         
+        # A move to another spelling of the same entry, on a share that ignores case
+        # or Unicode form, finds "its target" existing: it is the file itself (S1).
+        respelling = action == RenameAction.MOVE and is_respelling(old_path, new_path)
+
         # Check if target already exists
-        if new_path.exists():
+        if new_path.exists() and not respelling:
             return RenameResult(
                 success=False,
                 old_path=old_path,
@@ -201,57 +210,66 @@ def execute_rename(
                 error=f"Destination path is an existing directory: {new_path}",
             )
 
-        def source_is_current() -> bool:
-            return expected_source is None or file_identity(old_path) == expected_source
+        with (pinned_entry(old_path, is_allowed) as source,
+              pinned_entry(new_path, is_allowed) as destination,
+              pinned_file(old_path, is_allowed) as source_data):
 
-        if not source_is_current():
+            def source_is_current() -> bool:
+                return expected_source is None or file_identity(source) == expected_source
+
+            if not source_is_current():
+                return RenameResult(
+                    success=False,
+                    old_path=old_path,
+                    new_path=new_path,
+                    action=action,
+                    error=SOURCE_CHANGED_MESSAGE,
+                )
+
+            # Perform the operation
+            if respelling:
+                rename_respelling(source, destination)
+            elif action == RenameAction.MOVE:
+                # Use Path.rename (os.rename) which always renames to the exact
+                # destination path without directory semantics.  Fall back to
+                # copy-then-delete ONLY across filesystems: any other rename error
+                # (permissions, I/O) would fail the same way or worse on a copy.
+                try:
+                    commit_without_overwrite(source, destination)
+                except OSError as rename_error:
+                    if rename_error.errno != errno.EXDEV:
+                        raise
+                    move_across_filesystems(source, destination, source_is_current, read_from=source_data)
+
+            elif action == RenameAction.COPY:
+                atomic_copy(source_data, destination)
+
+            # Links need no pinned source: whoever could swap the entry or a folder
+            # for a symlink could make the same link themselves. The entry is linked
+            # as it is, never followed, the same on every Python version.
+            elif action == RenameAction.HARDLINK:
+                os.link(source, destination, follow_symlinks=False)
+
+            elif action == RenameAction.SYMLINK:
+                destination.symlink_to(old_path.resolve())
+
+            else:
+                return RenameResult(
+                    success=False,
+                    old_path=old_path,
+                    new_path=new_path,
+                    action=action,
+                    error=f"Unknown action: {action}"
+                )
+
             return RenameResult(
-                success=False,
+                success=True,
                 old_path=old_path,
                 new_path=new_path,
                 action=action,
-                error=SOURCE_CHANGED_MESSAGE,
+                result_identity=read_result_identity(destination),
             )
 
-        # Perform the operation
-        if action == RenameAction.MOVE:
-            # Use Path.rename (os.rename) which always renames to the exact
-            # destination path without directory semantics.  Fall back to
-            # copy-then-delete ONLY across filesystems: any other rename error
-            # (permissions, I/O) would fail the same way or worse on a copy.
-            try:
-                commit_without_overwrite(old_path, new_path)
-            except OSError as rename_error:
-                if rename_error.errno != errno.EXDEV:
-                    raise
-                move_across_filesystems(old_path, new_path, source_is_current)
-
-        elif action == RenameAction.COPY:
-            atomic_copy(old_path, new_path)
-        
-        elif action == RenameAction.HARDLINK:
-            new_path.hardlink_to(old_path)
-        
-        elif action == RenameAction.SYMLINK:
-            new_path.symlink_to(old_path.resolve())
-        
-        else:
-            return RenameResult(
-                success=False,
-                old_path=old_path,
-                new_path=new_path,
-                action=action,
-                error=f"Unknown action: {action}"
-            )
-        
-        return RenameResult(
-            success=True,
-            old_path=old_path,
-            new_path=new_path,
-            action=action,
-            result_identity=read_result_identity(new_path),
-        )
-        
     except Exception as e:
         return RenameResult(
             success=False,
@@ -260,6 +278,11 @@ def execute_rename(
             action=action,
             error=str(e)
         )
+
+
+def _named_after(name: str, stem: str) -> bool:
+    """Whether ``name`` is ``<stem>.…`` or ``<stem>-…``, so named after that stem."""
+    return name.startswith(stem + ".") or name.startswith(stem + "-")
 
 
 def find_companions(video_path: Path) -> list[Path]:
@@ -272,9 +295,10 @@ def find_companions(video_path: Path) -> list[Path]:
 
     The match is deliberately anchored to ``stem`` followed by ``.`` or ``-`` (not a
     bare prefix), so ``Scene2.srt`` is NOT treated as a companion of ``Scene.mp4``.
-    The video itself and any non-companion extension (including sibling *videos*
-    that happen to share the stem) are excluded. Best-effort: an unreadable
-    directory yields an empty list rather than raising.
+    A sidecar also named after a longer sibling video's stem belongs to that video
+    (A01): ``Site.Title.Part2.nfo`` goes with ``Site.Title.Part2.mp4``, not with
+    ``Site.Title.mp4``. Best-effort: an unreadable directory yields an empty list
+    rather than raising.
     """
     stem = video_path.stem
     if not stem:
@@ -284,20 +308,23 @@ def find_companions(video_path: Path) -> list[Path]:
     except OSError:
         return []
 
+    longer_video_stems = [p.stem for p in siblings
+                          if p.suffix.lower() in VIDEO_EXTENSIONS and len(p.stem) > len(stem)
+                          and _named_after(p.name, stem)]
     out: list[Path] = []
     for p in siblings:
-        if p == video_path:
+        if p == video_path or p.suffix.lower() not in _COMPANION_EXTS:
             continue
-        if p.suffix.lower() not in _COMPANION_EXTS:
+        if not _named_after(p.name, stem):
+            continue
+        if any(_named_after(p.name, other) for other in longer_video_stems):
             continue
         try:
             if not p.is_file():
                 continue
         except OSError:
             continue
-        name = p.name
-        if name == stem + p.suffix or name.startswith(stem + ".") or name.startswith(stem + "-"):
-            out.append(p)
+        out.append(p)
     return out
 
 

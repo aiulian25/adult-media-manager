@@ -9,6 +9,7 @@ patching the roots, so these run the same on a host or inside the image.
 import json
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -20,6 +21,7 @@ os.environ.setdefault("AMM_UPDATE_CHECK", "0")
 from tests.settled_client import SettledClient  # noqa: E402
 
 import app.main as main  # noqa: E402
+from app.core.api_guard import ApiGuard  # noqa: E402
 
 CONTENT = b"media-bytes" * 512
 TOKEN = "a-long-random-test-token"
@@ -233,6 +235,9 @@ class GuardFixture(unittest.TestCase):
     def setUp(self):
         self.client = SettledClient(main.app)
         self.guard_settings(token="", hosts=())
+        # Wrong logins are counted per client; one test's must not count in another.
+        main._failed_logins.clear()
+        self.addCleanup(main._failed_logins.clear)
 
     def guard_settings(self, *, token, hosts=()):
         for name, value in (("token", token), ("allowed_hosts", frozenset(hosts))):
@@ -288,6 +293,43 @@ class TokenTest(GuardFixture):
     def test_forged_cookie_is_refused(self):
         self.client.cookies.set("amm_session", "forged")
         self.assertEqual(self.client.get("/api/settings").status_code, 401)
+
+    def test_a_session_ends_on_the_server_when_it_expires(self):
+        """A16: the server keeps each session's expiry and checks it on every request."""
+        lifetime = main.SESSION_LIFETIME_SECONDS
+        self.client.cookies.set("amm_session", main._api_guard.issue_session(now=time.time() - lifetime - 1))
+        self.assertEqual(self.client.get("/api/settings").status_code, 401)
+        self.client.cookies.set("amm_session", main._api_guard.issue_session())
+        self.assertEqual(self.client.get("/api/settings").status_code, 200)
+
+    def test_a_session_the_server_never_issued_or_from_an_old_token_is_refused(self):
+        self.client.cookies.set("amm_session", "a-made-up-session-id")
+        self.assertEqual(self.client.get("/api/settings").status_code, 401)
+        self.client.cookies.set("amm_session", main._api_guard.issue_session())
+        self.guard_settings(token="a-new-token")
+        self.assertEqual(self.client.get("/api/settings").status_code, 401)
+
+    def test_signing_out_ends_only_that_session(self):
+        mine, other = main._api_guard.issue_session(), main._api_guard.issue_session()
+        self.client.cookies.set("amm_session", mine)
+        self.assertEqual(self.client.delete("/api/session").status_code, 204)
+        self.assertFalse(main._api_guard.session_is_valid(mine))
+        self.assertTrue(main._api_guard.session_is_valid(other))
+
+    def test_sessions_outlive_a_restart_and_are_kept_only_as_hashes(self):
+        session = main._api_guard.issue_session()
+        restarted = ApiGuard(token=TOKEN, sessions=main._JsonStore(main.DATA_DIR / "sessions.json", dict))
+        self.assertTrue(restarted.session_is_valid(session))
+        self.assertNotIn(session, (main.DATA_DIR / "sessions.json").read_text())
+
+    def test_repeated_wrong_tokens_make_a_client_wait(self):
+        """A16: the delay alone didn't limit guesses sent in parallel."""
+        with mock.patch.object(main, "_FAILED_LOGIN_DELAY_S", 0):
+            statuses = [self.client.post("/api/session", json={"token": "wrong"}).status_code
+                        for _ in range(main._FAILED_LOGIN_LIMIT)]
+            blocked = self.client.post("/api/session", json={"token": TOKEN})
+        self.assertEqual(statuses, [401] * main._FAILED_LOGIN_LIMIT)
+        self.assertEqual(blocked.status_code, 429, "even the right token waits once the limit is reached")
 
     def test_https_login_marks_the_cookie_secure(self):
         response = self.client.post("/api/session", json={"token": TOKEN},

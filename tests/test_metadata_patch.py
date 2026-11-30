@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from unittest import mock
 
@@ -195,6 +196,28 @@ class PatchNfoTest(unittest.TestCase):
         self.assertIn("<thumb>ann.jpg</thumb>", patched)
         self.assertLess(patched.index("Cid"), patched.index("Ann"), "the new order is written")
         self.assertNotIn("Bea", patched)
+
+
+class ControlCharacterTest(unittest.TestCase):
+    """A17: neither NFO writer lets a character XML 1.0 forbids through."""
+
+    hostile = "Scene\x0bTitle \x1b[1m\ufffe\tdone"
+    cleaned = "SceneTitle [1m\tdone"
+
+    def test_a_patched_nfo_stays_valid_xml(self):
+        patched = metadata_patch.patch_nfo("<movie><title>T</title></movie>", {"title": self.hostile}, ["title"])
+        self.assertEqual(ET.fromstring(patched.encode()).findtext("title"), self.cleaned)
+
+    def test_a_written_nfo_stays_valid_xml(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        video = Path(directory.name) / "clip.mp4"
+        video.write_bytes(b"x")
+        main.write_nfo(video, {"title": self.hostile, "description": self.hostile, "site": "S",
+                               "performers": [self.hostile], "tags": [self.hostile]})
+        root = ET.parse(video.with_suffix(".nfo")).getroot()
+        self.assertEqual([root.findtext("title"), root.findtext("plot"), root.findtext("actor/name")],
+                         [self.cleaned] * 3)
 
 
 if __name__ == "__main__":

@@ -9,14 +9,18 @@ import threading
 from contextlib import nullcontext
 from pathlib import Path
 from datetime import datetime
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, fields
 from typing import Optional
 
 from app.core.dedupe import FileIdentity
-from app.core.file_commit import commit_without_overwrite, move_across_filesystems
+from app.core.file_commit import (
+    PathRefused, commit_without_overwrite, flush_to_disk, is_respelling, keep_unreadable_copy,
+    move_across_filesystems, pinned_entry, pinned_file, rename_respelling,
+)
 from app.core.operations import PathBusyError
 from app.core.sidecars import (
-    ACTION_SIDECAR_REPLACED, POSTER_SUFFIX, SIDECAR_ACTIONS, SidecarReceipt, copy_replacing,
+    ACTION_SIDECAR_REPLACED, POSTER_SUFFIX, SIDECAR_ACTIONS, SIDECAR_BACKUP_FOLDER, SidecarReceipt,
+    copy_replacing, is_sidecar_backup,
 )
 
 
@@ -35,10 +39,12 @@ CODE_TARGET_CHANGED = "target_changed"
 CODE_BUSY = "busy"
 CODE_SOURCE_MISSING = "source_missing"
 CODE_LEGACY_UNVERIFIED = "legacy_unverified"
+CODE_FORBIDDEN = "forbidden"
+CODE_ALREADY_REVERTED = "already_reverted"
 
 # Reasons Undo Last moves on to an older move instead of stopping.
 _UNDO_SKIP_CODES = frozenset({
-    "already_reverted", "source_exists", "not_revertible", CODE_TARGET_CHANGED,
+    CODE_ALREADY_REVERTED, "source_exists", "not_revertible", CODE_TARGET_CHANGED,
 })
 
 
@@ -69,21 +75,41 @@ class HistoryEntry:
     reverted_at: Optional[str] = None
 
 
+_ENTRY_FIELDS = frozenset(entry_field.name for entry_field in fields(HistoryEntry))
+
+
+def entry_from_row(row) -> Optional[HistoryEntry]:
+    """A stored row as an entry (A12). Fields a newer version added are ignored; a
+    row that is missing a required field, or is not a row at all, gives None."""
+    if not isinstance(row, dict):
+        return None
+    try:
+        return HistoryEntry(**{key: value for key, value in row.items() if key in _ENTRY_FIELDS})
+    except TypeError:
+        return None
+
+
 class RenameHistory:
     """
     Tracks rename operations for undo support.
     Persists history to JSON file.
     """
     
-    def __init__(self, history_file: Path):
+    def __init__(self, history_file: Path, sidecar_backup_dir: Optional[Path] = None):
         """
         Initialize history tracker.
         
         Args:
             history_file: Path to history JSON file
+            sidecar_backup_dir: where replaced sidecars' undo copies live; by
+                default the folder beside the history file, as the app lays it out
         """
         self.history_file = history_file
+        self._sidecar_backup_dir = sidecar_backup_dir or history_file.parent / SIDECAR_BACKUP_FOLDER
         self.entries: list[HistoryEntry] = []
+        # False when the file couldn't be read and no copy of it could be kept:
+        # then nothing is ever written over it (A11).
+        self._writable = True
         self._lock = threading.Lock()  # Serialise concurrent batch writes
         # One revert at a time: each checks state and then acts on the filesystem,
         # and may run for minutes in a worker thread on a cross-filesystem move.
@@ -99,15 +125,34 @@ class RenameHistory:
         self._load()
     
     def _load(self):
-        """Load history from file."""
-        if self.history_file.exists():
-            try:
-                with open(self.history_file, 'r', encoding='utf-8') as f:
-                    data = json.load(f)
-                    self.entries = [HistoryEntry(**entry) for entry in data]
-            except Exception as e:
-                print(f"Error loading history: {e}")
-                self.entries = []
+        """Load history from file, keeping every row that can be read (A12).
+
+        One unreadable row, or a field from a newer version, used to empty the
+        whole history, which the next save then made permanent. Whatever is left
+        out now gets its original file copied aside first.
+        """
+        if not self.history_file.exists():
+            return
+        try:
+            with open(self.history_file, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+        except (OSError, ValueError) as error:
+            self._set_aside(f"it could not be read ({error})")
+            return
+        if not isinstance(data, list):
+            self._set_aside("it does not hold a list of rows")
+            return
+        self.entries = [entry for entry in map(entry_from_row, data) if entry is not None]
+        dropped = len(data) - len(self.entries)
+        if dropped:
+            self._set_aside(f"{dropped} of its rows could not be read")
+
+    def _set_aside(self, reason: str) -> None:
+        """Keep a copy of the file as it was, then save what was readable over it, so
+        the next start finds a good file. Without a copy, it is never written over."""
+        self._writable = keep_unreadable_copy(self.history_file, reason) is not None
+        if self._writable:
+            self._write_locked()
     
     def _save(self):
         """Save history to file atomically (must be called with self._lock held).
@@ -122,16 +167,22 @@ class RenameHistory:
             print(f"Error saving history: {e}")
 
     def _write_locked(self):
+        if not self._writable:
+            raise OSError(errno.EROFS, "history.json could not be read and no copy of it could be kept, "
+                                       "so it is not written over", str(self.history_file))
         self.history_file.parent.mkdir(parents=True, exist_ok=True)
         data = [asdict(entry) for entry in self.entries]
         tmp = Path(str(self.history_file) + ".tmp")
         with open(tmp, 'w', encoding='utf-8') as f:
             json.dump(data, f, indent=2, ensure_ascii=False)
+        flush_to_disk(tmp)
         os.replace(tmp, self.history_file)
 
     def replace_all(self, entries: list[dict]) -> None:
         """Replace the whole history with restored rows (R11). Raises if it cannot be saved."""
-        restored = [HistoryEntry(**entry) for entry in entries]
+        restored = [entry_from_row(entry) for entry in entries]
+        if None in restored:
+            raise ValueError("A history row in the backup could not be read")
         with self._lock:
             previous, self.entries = self.entries, restored
             try:
@@ -315,8 +366,8 @@ class RenameHistory:
         """Why this revert must not touch the filesystem, or None if it may."""
         is_move = entry.action == "move"
         if not os.path.lexists(new_path):
-            return "already_reverted"
-        if is_move and os.path.lexists(old_path):
+            return CODE_ALREADY_REVERTED
+        if is_move and os.path.lexists(old_path) and not is_respelling(new_path, old_path):
             return "source_exists"
         if entry.result_identity is None:
             # Moving back destroys nothing, so an old record may still do that.
@@ -329,14 +380,21 @@ class RenameHistory:
         return None
 
     @staticmethod
-    def _move_back(new_path: Path, old_path: Path) -> None:
+    def _move_back(new_path: Path, old_path: Path, is_allowed) -> None:
+        # ponytail: mkdir follows the path, so a folder swapped meanwhile can get an
+        # empty folder made outside; nothing moves there, the pin below refuses it.
         old_path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            commit_without_overwrite(new_path, old_path)
-        except OSError as rename_error:
-            if rename_error.errno != errno.EXDEV:
-                raise
-            move_across_filesystems(new_path, old_path)
+        with pinned_entry(old_path, is_allowed) as destination:
+            if is_respelling(new_path, destination):
+                rename_respelling(new_path, destination)
+                return
+            try:
+                commit_without_overwrite(new_path, destination)
+            except OSError as rename_error:
+                if rename_error.errno != errno.EXDEV:
+                    raise
+                with pinned_file(new_path, is_allowed) as data:
+                    move_across_filesystems(new_path, destination, read_from=data)
 
     def _restore_sidecar(self, entry: HistoryEntry, path: Path) -> None:
         """Undo one sidecar write. Marks the entry reverted, so the rewrites below
@@ -349,37 +407,44 @@ class RenameHistory:
         entry.reverted_at = datetime.now().isoformat()
         restored = FileIdentity.of(os.lstat(path))
         for identity in (entry.result_identity, entry.prior_identity):
-            self.record_rewrites([(path, FileIdentity(**identity), restored)], include_sidecars=True)
+            self.record_rewrites([(entry.new_path, FileIdentity(**identity), restored)], include_sidecars=True)
         backup.unlink(missing_ok=True)
 
     def _sidecar_blocker(self, entry: HistoryEntry, path: Path) -> Optional[str]:
         if not os.path.lexists(path):
-            return "already_reverted"
+            return CODE_ALREADY_REVERTED
         if asdict(FileIdentity.of(os.lstat(path))) != entry.result_identity:
             return CODE_TARGET_CHANGED
         if entry.action == ACTION_SIDECAR_REPLACED and not os.path.lexists(entry.old_path):
             return CODE_SOURCE_MISSING
         return None
 
-    def _apply_revert(self, entry: HistoryEntry, old_path: Path, new_path: Path) -> Optional[str]:
+    def _apply_revert(self, entry: HistoryEntry, old_path: Path, new_path: Path,
+                      is_allowed) -> Optional[str]:
         """Make the change on disk, or return why it must not happen."""
-        if entry.action in SIDECAR_ACTIONS:
-            blocker = self._sidecar_blocker(entry, new_path)
-            if not blocker:
-                self._restore_sidecar(entry, new_path)
-            return blocker
+        is_sidecar = entry.action in SIDECAR_ACTIONS
         # A record of "copying a file onto itself": deleting new_path
         # would delete the source. Older versions wrote these.
-        if self._names_same_path(old_path, new_path):
+        if not is_sidecar and self._names_same_path(old_path, new_path):
             return "not_revertible"
-        blocker = self._revert_blocker(entry, old_path, new_path)
-        if blocker:
-            return blocker
-        if entry.action == "move":
-            self._move_back(new_path, old_path)
-        else:
-            new_path.unlink()
-        return None
+        if not os.path.lexists(new_path):
+            return CODE_ALREADY_REVERTED
+        # Checked and changed through its folder, pinned, so a folder swapped for a
+        # symlink meanwhile can't redirect the change (S2).
+        with pinned_entry(new_path, is_allowed) as reachable:
+            if is_sidecar:
+                blocker = self._sidecar_blocker(entry, reachable)
+                if not blocker:
+                    self._restore_sidecar(entry, reachable)
+                return blocker
+            blocker = self._revert_blocker(entry, old_path, reachable)
+            if blocker:
+                return blocker
+            if entry.action == "move":
+                self._move_back(reachable, old_path, is_allowed)
+            else:
+                reachable.unlink()
+            return None
 
     def _record_reverted(self, entry: HistoryEntry) -> None:
         entry.reverted_at = datetime.now().isoformat()
@@ -413,7 +478,8 @@ class RenameHistory:
         On success an ``"undo"`` entry is appended so the action is itself logged.
 
         ``is_allowed``: optional ``Callable[[Path], bool]`` used to confine the
-        move/delete to permitted roots.  It is injected by the endpoint layer so
+        move/delete to permitted roots, checked again on the pinned folders the
+        change acts through (S2).  It is injected by the endpoint layer so
         this core class stays decoupled from the Docker/native path allowlist —
         no platform-specific logic lives here, so behaviour is identical on every
         build target.
@@ -436,19 +502,24 @@ class RenameHistory:
         is_sidecar = action in SIDECAR_ACTIONS
         # A sidecar's old_path is its backup in the app's own data folder.
         if is_allowed is not None and not (is_allowed(new_path) and (is_sidecar or is_allowed(old_path))):
-            return False, "forbidden"
+            return False, CODE_FORBIDDEN
+        # Restoring this copies old_path over the sidecar and then deletes old_path.
+        if action == ACTION_SIDECAR_REPLACED and not is_sidecar_backup(old_path, self._sidecar_backup_dir):
+            return False, CODE_FORBIDDEN
 
         with self._revert_lock:
             if entry.reverted_at:
-                return False, "already_reverted"
+                return False, CODE_ALREADY_REVERTED
             try:
                 with guard(entry) if guard is not None else nullcontext():
-                    refusal = self._apply_revert(entry, old_path, new_path)
+                    refusal = self._apply_revert(entry, old_path, new_path, is_allowed)
                     if refusal:
                         return False, refusal
                     self._record_reverted(entry)
             except PathBusyError:
                 return False, CODE_BUSY
+            except PathRefused:
+                return False, CODE_FORBIDDEN
             except Exception as e:
                 print(f"Error reverting {action} {new_path} -> {old_path}: {e}")
                 return False, "error"
@@ -483,7 +554,7 @@ class RenameHistory:
             for e in self._sidecars_to_undo(members, file_members):
                 ok, code = self.revert_entry(e, is_allowed=is_allowed, on_reverted=on_reverted,
                                              guard=guard)
-                if not ok and code != "already_reverted":
+                if not ok and code != CODE_ALREADY_REVERTED:
                     results.append((e.new_path, ok, code))
             for e in file_members:
                 ok, code = self.revert_entry(e, is_allowed=is_allowed, on_reverted=on_reverted,
@@ -499,7 +570,7 @@ class RenameHistory:
             blocker = self._revert_blocker(entry, Path(entry.old_path), Path(entry.new_path))
         except OSError:
             return True
-        return blocker not in (None, "already_reverted")
+        return blocker not in (None, CODE_ALREADY_REVERTED)
 
     def _sidecars_to_undo(self, members: list[HistoryEntry],
                           file_members: list[HistoryEntry]) -> list[HistoryEntry]:

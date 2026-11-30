@@ -9,7 +9,6 @@ const WATCH_REFRESH_MS = 30000;
 const WATCH_API = '/api/watch';
 // A file list is passed to the scan comma-separated, so a path containing a
 // comma cannot travel that way; such files stay in the inbox.
-const SCAN_LIST_SEPARATOR = ',';
 
 async function _watchRequest(url, body) {
     const settings = body === undefined ? undefined
@@ -106,14 +105,12 @@ async function reviewInbox() {
         showToast(t('inbox.button'), failure.message, 'error');
         return;
     }
-    const paths = items.map(item => item.path).filter(path => !path.includes(SCAN_LIST_SEPARATOR));
-    const left = items.length - paths.length;
-    if (left) showToast(t('inbox.button'), t('inbox.skipped_comma', { n: left }), 'info');
+    const paths = items.map(item => item.path);
     if (!paths.length) {
         refreshWatch();
         return;
     }
-    scanPath.value = paths.join(SCAN_LIST_SEPARATOR);
+    setScanPaths(paths);
     await _watchRequest(`${WATCH_API}/inbox/claim`, { paths });
     refreshWatch();
     await scanFolder();

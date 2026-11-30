@@ -65,7 +65,7 @@ const INBOX = [
             }
             return answer(state());
         };
-        window.scanFolder = async () => { window.__watch.scans.push(scanPath.value); };
+        window.scanFolder = async () => { window.__watch.scans.push(scanTargets()); };
     }, ROOTS, INBOX);
 
     await page.evaluate(() => refreshWatch());
@@ -78,14 +78,12 @@ const INBOX = [
     const review = await page.evaluate(() => ({
         scanned: window.__watch.scans[0],
         claimed: window.__watch.requests.find(r => r.address === '/api/watch/inbox/claim').body.paths,
-        toast: document.getElementById('toast-container').textContent,
-        expected: t('inbox.skipped_comma', { n: 1 }),
     }));
-    check(review.scanned === '/media/downloads/one.mp4,/media/downloads/two.mkv',
-          'reviewing the inbox scans its files', review.scanned);
-    check(JSON.stringify(review.claimed) === JSON.stringify(['/media/downloads/one.mp4', '/media/downloads/two.mkv']),
-          'and takes exactly those out of the inbox');
-    check(review.toast.includes(review.expected), 'a path the scan cannot take is said to stay behind');
+    const everyFile = INBOX.map(item => item.path);
+    check(JSON.stringify(review.scanned) === JSON.stringify({ paths: everyFile }),
+          'reviewing the inbox scans its files, sent as a list, a comma in a name included (A08)',
+          JSON.stringify(review.scanned));
+    check(JSON.stringify(review.claimed) === JSON.stringify(everyFile), 'and takes exactly those out of the inbox');
 
     const rows = await page.evaluate(() => [...document.querySelectorAll('#watch-list .watch-row')].map(row => ({
         path: row.querySelector('.watch-path').textContent,

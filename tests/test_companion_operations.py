@@ -109,6 +109,27 @@ class CompanionOutcomeTest(Fixture):
         self.assertTrue(subtitle.exists())
 
 
+class SiblingVideoTest(Fixture):
+    """A01: a sidecar named after a longer sibling video belongs to that video."""
+
+    def test_a_rename_leaves_sibling_videos_their_sidecars(self):
+        own = ["Old.nfo", "Old.eng.srt", "Old-poster.jpg"]
+        siblings = ["Old.Part2.mp4", "Old.Part2.nfo", "Old.Part2.srt",
+                    "Old-2.mp4", "Old-2.nfo", "Old.2021.mp4", "Old.2021-poster.jpg"]
+        for name in own + siblings:
+            (self.root / name).write_text(name)
+        row = self.rename()
+        moved = sorted(Path(c["old_path"]).name for c in row["companions"])
+        self.assertEqual(moved, sorted(own))
+        self.assertEqual([name for name in siblings if not (self.root / name).exists()], [])
+
+    def test_a_second_copy_of_the_same_video_does_not_hold_the_sidecars(self):
+        (self.root / "Old.mkv").write_bytes(VIDEO_BYTES)
+        (self.root / "Old.nfo").write_text(OLD_NFO)
+        row = self.rename()
+        self.assertEqual([Path(c["old_path"]).name for c in row["companions"]], ["Old.nfo"])
+
+
 class ManualSaveTest(Fixture):
     def test_manual_move_and_revert_restore_the_video_and_companions(self):
         subtitle = self.root / "Old.srt"

@@ -4,6 +4,7 @@ Supports common adult content filename patterns.
 """
 
 import re
+from datetime import date, datetime
 from pathlib import Path
 from dataclasses import dataclass, field
 from typing import Optional
@@ -235,6 +236,28 @@ def extract_performers(text: str) -> list[str]:
     return performers if performers else [text.strip()]
 
 
+# A two-digit year up to this far past the current one is 20xx and anything later
+# is 19xx, so a 1999 scene labelled "99.12.31" isn't dated 2099 (A19).
+_TWO_DIGIT_YEAR_LEEWAY = 1
+_YEARS_PER_CENTURY = 100
+_CENTURY_2000 = 2000
+_CENTURY_1900 = 1900
+
+
+def _full_year(two_digit_year: int) -> int:
+    current = datetime.now().year % _YEARS_PER_CENTURY
+    century = _CENTURY_2000 if two_digit_year <= current + _TWO_DIGIT_YEAR_LEEWAY else _CENTURY_1900
+    return century + two_digit_year
+
+
+def _calendar_date(year: int, month: str, day: str) -> tuple[Optional[str], Optional[int]]:
+    """(YYYY-MM-DD, year) for a real date; (None, None) for one like 2023-02-30."""
+    try:
+        return date(year, int(month), int(day)).isoformat(), year
+    except ValueError:
+        return None, None
+
+
 def parse_date(date_str: str) -> tuple[Optional[str], Optional[int]]:
     """
     Parse date string and return (YYYY-MM-DD, year).
@@ -244,16 +267,14 @@ def parse_date(date_str: str) -> tuple[Optional[str], Optional[int]]:
     match = re.match(r'(\d{4})[-.](\d{2})[-.](\d{2})', date_str)
     if match:
         year, month, day = match.groups()
-        return f"{year}-{month}-{day}", int(year)
-    
+        return _calendar_date(int(year), month, day)
+
     # Short date: YY.MM.DD
     match = re.match(r'(\d{2})[-.](\d{2})[-.](\d{2})', date_str)
     if match:
-        yy, month, day = match.groups()
-        # Assume 20xx for dates
-        year = f"20{yy}"
-        return f"{year}-{month}-{day}", int(year)
-    
+        two_digit_year, month, day = match.groups()
+        return _calendar_date(_full_year(int(two_digit_year)), month, day)
+
     return None, None
 
 
@@ -339,8 +360,7 @@ def _detect_filename(path: Path) -> AdultDetectionResult:
                                      clean_text(g[5]), release_date, year, g[6], filename)
             if idx in (1, 3):
                 # [Site] Performer - Scene (YYYY-MM-DD)  /  Site - Performer - Scene (Date)
-                release_date = g[3]
-                year = int(release_date[:4]) if release_date else None
+                release_date, year = parse_date(g[3])
                 return _build_result(original, g[0].strip(), extract_performers(g[1]),
                                      clean_text(g[2]), release_date, year, None, filename)
             if idx == 2:

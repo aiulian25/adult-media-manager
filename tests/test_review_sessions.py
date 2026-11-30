@@ -138,6 +138,13 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(response.status_code, 413)
         self.assertEqual(self.client.get("/api/review-sessions").json()["sessions"], [])
 
+    def test_picked_scan_paths_come_back_whole(self):
+        """A08: a review keeps the picked paths as a list, so a folder named "x," stays one."""
+        state = {**review_with([]), "scan_paths": [str(self.media / "x,"), str(self.media / "Ann, Bea.mp4")]}
+        created = self.client.post("/api/review-sessions", json={"name": "R", "state": state}).json()
+        restored = self.client.get(f"/api/review-sessions/{created['id']}").json()
+        self.assertEqual(restored["state"]["scan_paths"], state["scan_paths"])
+
     def test_without_a_store_the_feature_says_so(self):
         with mock.patch.object(main, "_review_store", None):
             self.assertEqual(self.client.get("/api/review-sessions").status_code, 503)

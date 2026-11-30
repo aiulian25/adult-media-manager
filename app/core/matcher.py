@@ -433,12 +433,13 @@ def score_match(file_data: dict, api_result: dict, alias_resolver=None,
         present_weight += w
         fields.append("performers")
 
-    # 2. Site/studio matching (30% weight)
+    # 2. Site/studio matching (30% weight). Like every field, only comparable when
+    #    both sides carry it: a provider with no site says nothing against it (A20).
     file_site = file_data.get("site")
-    if file_site:
+    api_site = api_result.get("site")
+    if file_site and api_site:
         w = CASCADE_WEIGHTS["site"]
-        weighted += match_site(file_site, api_result.get("site", ""),
-                               site_resolver=site_resolver) * w
+        weighted += match_site(file_site, api_site, site_resolver=site_resolver) * w
         present_weight += w
         fields.append("site")
 

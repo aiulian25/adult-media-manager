@@ -11,7 +11,7 @@ async function openBrowseModal() {
     // Derive a directory to start from. If scanPath contains files or a
     // comma-separated list, walk up to the parent directory so the browse
     // API never receives a file path.
-    let startPath = (scanPath.value || '').split(',')[0].trim() || _getDefaultBrowsePath();
+    let startPath = firstScanPath(scanPath.value) || _getDefaultBrowsePath();
     const lastSlash = startPath.lastIndexOf('/');
     const lastName  = startPath.substring(lastSlash + 1);
     if (lastName.includes('.')) {
@@ -376,12 +376,12 @@ function _maybeEnableHiddenScan(paths) {
 
 function selectBrowseFolder() {
     if (browseSelectionMode === 'folder') {
-        scanPath.value = currentBrowsePath;
+        setScanPaths([currentBrowsePath]);
         _maybeEnableHiddenScan([currentBrowsePath]);
         browseModal.classList.add('hidden');
     } else if (browseSelectionMode === 'files' && selectedFiles.length > 0) {
         // Set scan path and auto-scan immediately — no extra click needed
-        scanPath.value = selectedFiles.map(f => f.path).join(',');
+        setScanPaths(selectedFiles.map(f => f.path));
         _maybeEnableHiddenScan(selectedFiles.map(f => f.path));
         browseModal.classList.add('hidden');
         scanFolder();   // ← auto-trigger
@@ -712,25 +712,28 @@ async function openLibraryModal() {
 }
 
 function _libraryStatTiles(s) {
-    const tile = (labelKey, val, raw = false) =>
-        `<div class="library-tile"><span class="library-tile-num">${raw ? val : (Number(val) || 0)}</span>` +
-        `<span class="library-tile-label">${escapeHtml(t(labelKey))}</span></div>`;
-    let html = tile('library.tracked', s.total)
-             + tile('library.organized', s.organized)
-             + tile('library.confirmed', s.confirmed)
-             + tile('library.duplicate_groups', s.duplicates);
+    // A count, or text such as a file size; shown as text either way.
+    const tileHtml = (labelKey, value) => {
+        const shown = typeof value === 'string' ? value : (Number(value) || 0);
+        return `<div class="library-tile"><span class="library-tile-num">${escapeHtml(shown)}</span>` +
+               `<span class="library-tile-label">${escapeHtml(t(labelKey))}</span></div>`;
+    };
+    let html = tileHtml('library.tracked', s.total)
+             + tileHtml('library.organized', s.organized)
+             + tileHtml('library.confirmed', s.confirmed)
+             + tileHtml('library.duplicate_groups', s.duplicates);
     // F16: what AMM has learned/accumulated on disk + guarded maintenance.
     const st = s.stores;
     if (st) {
         html += `
             <div class="library-stores-row">
                 <div class="library-stores-title">${escapeHtml(t('library.stores_title'))}</div>
-                ${tile('library.store_cache', st.match_cache.count)}
-                ${tile('library.store_aliases', st.aliases.count)}
-                ${tile('library.store_history', st.history.count)}
+                ${tileHtml('library.store_cache', st.match_cache.count)}
+                ${tileHtml('library.store_aliases', st.aliases.count)}
+                ${tileHtml('library.store_history', st.history.count)}
                 ${/* F3: embeds recorded in the durable audit trail */ ''}
-                ${st.embed_log ? tile('library.store_embeds', st.embed_log.count) : ''}
-                ${tile('library.store_thumbs', escapeHtml(formatFileSize(st.thumbnails.bytes)), true)}
+                ${st.embed_log ? tileHtml('library.store_embeds', st.embed_log.count) : ''}
+                ${tileHtml('library.store_thumbs', formatFileSize(st.thumbnails.bytes))}
                 <div class="library-maint-btns">
                     <button class="glass-btn" id="library-clear-cache">🧹 ${escapeHtml(t('library.clear_cache'))}</button>
                     <button class="glass-btn" id="library-clear-thumbs">🧹 ${escapeHtml(t('library.clear_thumbs'))}</button>
@@ -790,31 +793,31 @@ function _renderLibraryDupes() {
         const kindLabel = g.kind === 'phash' ? t('library.similar') : t('library.identical');
         const paths = g.paths || [];
         const sizes = g.sizes || [];
-        const rows = paths.map((p, i) => {
+        const rowsHtml = paths.map((p, i) => {
             const size = formatFileSize(sizes[i]);
-            const removeBtn = _isInWorkingList(p)
+            const removeButtonHtml = _isInWorkingList(p)
                 ? `<button class="glass-btn library-remove" data-path="${escapeHtml(p)}">✕ ${escapeHtml(t('match.remove'))}</button>`
                 : '';
             return `<div class="library-dupe-row">
                         <span class="library-dupe-path" title="${escapeHtml(p)}">${escapeHtml(p)}</span>
                         <span class="library-dupe-size">${escapeHtml(size)}</span>
-                        ${removeBtn}
+                        ${removeButtonHtml}
                     </div>`;
         }).join('');
         // Resolve (F16) is offered ONLY for same-fingerprint groups — pHash groups
         // are different encodes of the same scene, not safe to auto-reclaim.
         // The fingerprint is sampled, so these are candidates until the server
         // compares whole files on Resolve.
-        const resolveBtn = g.kind === 'oshash' && paths.length > 1
+        const resolveButtonHtml = g.kind === 'oshash' && paths.length > 1
             ? `<button class="glass-btn library-resolve-btn" data-group="${gi}">${escapeHtml(t('library.resolve'))}</button>`
             : '';
         return `<div class="glass-panel library-group" data-group="${gi}">
                     <div class="library-group-head">
                         <span class="library-group-kind library-kind-${escapeHtml(g.kind)}">${escapeHtml(kindLabel)}</span>
                         <span class="library-group-count">${escapeHtml(t('library.copies', { n: g.count }))}</span>
-                        ${resolveBtn}
+                        ${resolveButtonHtml}
                     </div>
-                    ${rows}
+                    ${rowsHtml}
                     <div class="library-resolve-panel" id="resolve-panel-${gi}" hidden></div>
                 </div>`;
     }).join('');
@@ -834,7 +837,7 @@ function _openResolvePanel(gi) {
     let largest = 0;
     sizes.forEach((s, i) => { if ((s || 0) > (sizes[largest] || 0)) largest = i; });
 
-    const radios = paths.map((p, i) => `
+    const radiosHtml = paths.map((p, i) => `
         <label class="library-resolve-row">
             <input type="radio" name="resolve-keep-${gi}" value="${escapeHtml(p)}" ${i === largest ? 'checked' : ''}>
             <span class="library-dupe-path" title="${escapeHtml(p)}">${escapeHtml(p)}</span>
@@ -845,7 +848,7 @@ function _openResolvePanel(gi) {
     panel.innerHTML = `
         <div class="library-resolve-keep-label">${escapeHtml(t('library.resolve_verify_note'))}</div>
         <div class="library-resolve-keep-label">${escapeHtml(t('library.resolve_keep'))}</div>
-        ${radios}
+        ${radiosHtml}
         <div class="library-resolve-controls">
             <select class="glass-input resolve-mode" id="resolve-mode-${gi}">
                 <option value="hardlink">${escapeHtml(t('library.resolve_hardlink'))}</option>

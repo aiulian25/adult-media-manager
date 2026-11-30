@@ -81,8 +81,11 @@ def restore(archive: Path) -> dict:
     uploaded = client.post("/api/backups/upload", content=archive.read_bytes())
     assert uploaded.status_code == 200, uploaded.text
     preview = client.post("/api/backups/preview", json={"name": uploaded.json()["name"]}).json()
-    restored = client.post("/api/backups/restore", json={"name": uploaded.json()["name"]})
-    return {"preview": preview, "status": restored.status_code, "response": restored.json()}
+    refused = client.post("/api/backups/restore", json={"name": uploaded.json()["name"]})
+    # Another installation's archive is unsigned here, so it restores once trusted (A18).
+    restored = client.post("/api/backups/restore", json={"name": uploaded.json()["name"], "trust_unsigned": True})
+    return {"preview": preview, "untrusted_status": refused.status_code,
+            "status": restored.status_code, "response": restored.json()}
 
 
 def revert_sidecar(media: Path) -> dict:

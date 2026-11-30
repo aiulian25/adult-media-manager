@@ -1,5 +1,6 @@
 """Backup and restore of the app's state (R11)."""
 
+import hashlib
 import io
 import json
 import os
@@ -59,6 +60,8 @@ class RoundTripTest(unittest.TestCase):
         self.assertEqual(after["settings"], {"locale": "de", "tpdb_api_key": "key-from-B"},
                          "settings come back; a key the backup left out stays as it was")
         self.assertEqual(restored["preview"]["problems"], [])
+        self.assertFalse(restored["preview"]["signed"], "another installation's archive is not signed here")
+        self.assertEqual(restored["untrusted_status"], 422, "so it is restored only once the user trusts it")
         self.assertEqual([(root["path"], root["records"], root["present"]) for root in restored["preview"]["roots"]],
                          [(str(Path(*self.media.parts[:3])), 2, True)])
 
@@ -79,6 +82,18 @@ class RoundTripTest(unittest.TestCase):
         self.assertEqual(outcome["status"], 500)
         self.assertTrue(outcome["unchanged"], "catalog, history and match cache are as before")
         self.assertEqual(outcome["settings"], {"tpdb_api_key": "key-from-B", "locale": "fr"})
+
+
+def reforged(source: Path, change) -> bytes:
+    """The archive with `change(members)` applied and its checksums rewritten to match,
+    as someone editing it would. Its signature can't be rewritten without the key."""
+    def change_and_recount(members):
+        change(members)
+        manifest = json.loads(members["manifest.json"])
+        for name, meta in manifest["files"].items():
+            meta.update(size=len(members[name]), sha256=hashlib.sha256(members[name]).hexdigest())
+        members["manifest.json"] = json.dumps(manifest).encode()
+    return rewritten(source, change_and_recount)
 
 
 def rewritten(source: Path, change) -> bytes:
@@ -108,6 +123,7 @@ class ArchiveCheckTest(unittest.TestCase):
         preview = self.client.post("/api/backups/preview", json={"name": self.name}).json()
         self.assertEqual((preview["problems"], preview["app_version"], preview["current_version"]),
                          ([], main.APP_VERSION, main.APP_VERSION))
+        self.assertTrue(preview["signed"], "a backup made here carries this installation's signature")
         self.assertIn("history.json", [store["store"] for store in preview["stores"]])
 
     def test_a_changed_member_is_refused_before_anything_is_restored(self):
@@ -129,6 +145,44 @@ class ArchiveCheckTest(unittest.TestCase):
         self.assertEqual(main._SETTINGS_FILE.read_bytes() if main._SETTINGS_FILE.exists() else None, settings_before)
         self.assertFalse(list(main._STATE_BACKUP_DIR.glob(f"{main._BACKUP_KIND_BEFORE_RESTORE}-*")),
                          "a refused archive does not even start a restore")
+
+    def test_an_edited_backup_with_matching_checksums_needs_trust(self):
+        """A18: rewriting the checksums along with a member doesn't make an archive pass as ours."""
+        def locale_changed(members):
+            settings = json.loads(members["settings.json"])
+            members["settings.json"] = json.dumps({**settings, "locale": "fr"}).encode()
+
+        uploaded = self.upload(reforged(self.path, locale_changed))
+        self.assertEqual(uploaded.status_code, 200, uploaded.text)
+        name = uploaded.json()["name"]
+        preview = self.client.post("/api/backups/preview", json={"name": name}).json()
+        self.assertEqual((preview["problems"], preview["signed"]), ([], False))
+        refused = self.client.post("/api/backups/restore", json={"name": name})
+        self.assertEqual((refused.status_code, refused.json()["detail"]), (422, main.BACKUP_UNSIGNED_MESSAGE))
+
+    def test_a_history_row_pointing_outside_the_undo_copies_is_refused_even_when_trusted(self):
+        """A18: a planted undo row is caught at restore, not only at revert."""
+        planted = {"id": "planted", "timestamp": "2026-01-01T00:00:00", "old_path": "/etc/passwd",
+                   "new_path": "/media/clip.nfo", "action": "sidecar_replaced", "success": True}
+
+        def history_planted(members):
+            members["history.json"] = json.dumps(json.loads(members["history.json"]) + [planted]).encode()
+
+        name = self.upload(reforged(self.path, history_planted)).json()["name"]
+        preview = self.client.post("/api/backups/preview", json={"name": name}).json()
+        self.assertIn(main.BACKUP_FOREIGN_UNDO_MESSAGE, preview["problems"])
+        refused = self.client.post("/api/backups/restore", json={"name": name, "trust_unsigned": True})
+        self.assertEqual(refused.status_code, 422)
+        self.assertIn(main.BACKUP_FOREIGN_UNDO_MESSAGE, refused.json()["detail"])
+
+    def test_a_history_row_that_is_not_a_row_reads_as_damaged(self):
+        def history_damaged(members):
+            members["history.json"] = json.dumps(json.loads(members["history.json"]) + ["not a row"]).encode()
+
+        name = self.upload(reforged(self.path, history_damaged)).json()["name"]
+        preview = self.client.post("/api/backups/preview", json={"name": name})
+        self.assertEqual(preview.status_code, 200, preview.text)
+        self.assertIn(main.BACKUP_STORE_DAMAGED_MESSAGE.format(store="history.json"), preview.json()["problems"])
 
     def test_added_removed_and_escaping_members_and_other_files_are_refused(self):
         def added(members):

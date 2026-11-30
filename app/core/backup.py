@@ -8,28 +8,36 @@ in it. The API keys in settings.json are left out unless the user includes them.
 
 The manifest lists each member's size and SHA-256. An archive with a member that
 is missing, extra, unlisted or changed since it was written is refused before
-anything is restored. Without a key the manifest itself cannot be authenticated:
-someone who rewrites a member and its checksum together is not detected.
+anything is restored. The manifest is also signed with a key that never leaves
+this installation's data folder (A18): an archive edited elsewhere, even with its
+checksums rewritten to match, no longer carries a valid signature. An archive from
+another installation is unsigned here too, so a restore asks before trusting it.
 """
 
 import hashlib
+import hmac
 import json
 import os
 import re
+import secrets
 import shutil
 import sqlite3
 import zipfile
 from contextlib import closing
 from pathlib import Path, PurePosixPath
+from typing import Optional
 
-from app.core.sidecars import ACTION_SIDECAR_REPLACED
+from app.core.file_commit import create_private_file
+from app.core.sidecars import ACTION_SIDECAR_REPLACED, SIDECAR_BACKUP_FOLDER
 
 FORMAT = "adult-media-manager-state"
 FORMAT_VERSION = 1
 MANIFEST = "manifest.json"
-SIDECAR_FOLDER = "sidecar-backups"
+SIDECAR_FOLDER = SIDECAR_BACKUP_FOLDER
 SECRET_SETTINGS = ("tpdb_api_key", "stashdb_api_key")
 SIDECAR_NAME = re.compile(r"^[0-9a-f]{32}-[^/\\]+$")
+SIGNATURE_FIELD = "signature"
+_SIGNING_KEY_BYTES = 32
 
 
 class ArchiveRefused(Exception):
@@ -82,6 +90,9 @@ def remap_sidecar_backups(entries: list[dict], old_folder: str, new_folder: Path
     prefix = old_folder.rstrip("/") + "/"
     remapped = []
     for entry in entries:
+        if not isinstance(entry, dict):
+            remapped.append(entry)      # left for the restore's check to report as damaged
+            continue
         old_path = entry.get("old_path") or ""
         if entry.get("action") == ACTION_SIDECAR_REPLACED and old_path.startswith(prefix):
             entry = {**entry, "old_path": str(new_folder / old_path[len(prefix):])}
@@ -89,14 +100,45 @@ def remap_sidecar_backups(entries: list[dict], old_folder: str, new_folder: Path
     return remapped
 
 
-def write_archive(destination: Path, members: dict[str, Path], manifest: dict) -> dict:
-    """Write `members` (archive name → file) and a manifest of their checksums."""
+def signing_key(path: Path) -> bytes:
+    """This installation's key for signing its backups, made on first use. It is never
+    put into a backup, so an archive can't carry what would sign an edited copy."""
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        pass
+    key = secrets.token_bytes(_SIGNING_KEY_BYTES)
+    try:
+        with create_private_file(path) as stream:
+            stream.write(key)
+    except FileExistsError:
+        return path.read_bytes()
+    return key
+
+
+def _manifest_signature(manifest: dict, key: bytes) -> str:
+    unsigned = {name: value for name, value in manifest.items() if name != SIGNATURE_FIELD}
+    canonical = json.dumps(unsigned, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hmac.new(key, canonical, hashlib.sha256).hexdigest()
+
+
+def is_signed_by(manifest: dict, key: bytes) -> bool:
+    """Whether this installation made the archive and nothing in it changed since."""
+    signature = manifest.get(SIGNATURE_FIELD)
+    return isinstance(signature, str) and hmac.compare_digest(signature, _manifest_signature(manifest, key))
+
+
+def write_archive(destination: Path, members: dict[str, Path], manifest: dict,
+                  key: Optional[bytes] = None) -> dict:
+    """Write `members` (archive name → file) and a manifest of their checksums, signed with `key`."""
     manifest = {**manifest, "format": FORMAT, "format_version": FORMAT_VERSION,
                 "files": {name: {"size": path.stat().st_size, "sha256": file_digest(path)}
                           for name, path in members.items()}}
+    if key is not None:
+        manifest[SIGNATURE_FIELD] = _manifest_signature(manifest, key)
     partial = destination.with_name(destination.name + ".partial")
     try:
-        with zipfile.ZipFile(partial, "x", zipfile.ZIP_DEFLATED) as archive:
+        with create_private_file(partial) as stream, zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED) as archive:
             archive.writestr(MANIFEST, json.dumps(manifest, indent=2))
             for name, path in members.items():
                 archive.write(path, name)

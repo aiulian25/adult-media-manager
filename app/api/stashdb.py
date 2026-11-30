@@ -25,7 +25,7 @@ import httpx
 from app.core.catalog import PHASH_FRAME_DECIMAL, PHASH_SPRITE_HEX
 from app.core.operations import child_processes
 from app.core.provider_budget import ERROR_AUTH, ERROR_REJECTED, LookupErrors, ProviderBudget, describe, error_kind
-from app.core.tools import ffmpeg_path, ffprobe_path
+from app.core.tools import LOCAL_INPUT_ONLY, ffmpeg_path, ffprobe_path
 
 GRAPHQL_ENDPOINT = "https://stashdb.org/graphql"
 
@@ -285,7 +285,7 @@ def _sprite_frame_cmd(file_path: Path, seek: float) -> list[str]:
     the same swscale `scale=160:-2` output; BMP is lossless).
     """
     return [
-        ffmpeg_path(), "-ss", str(seek), "-i", str(file_path),
+        ffmpeg_path(), *LOCAL_INPUT_ONLY, "-ss", str(seek), "-i", str(file_path),
         "-vframes", "1",
         "-vf", f"scale={_SPRITE_SCREENSHOT_WIDTH}:-2",
         "-f", "rawvideo", "-pix_fmt", "rgb24",
@@ -420,7 +420,7 @@ def compute_videophash_sync(file_path: Path) -> Optional[str]:
     """Stash-compatible sprite pHash (sync, scan path). None on any failure."""
     try:
         probe = subprocess.run(
-            [ffprobe_path(), "-v", "quiet", "-print_format", "json",
+            [ffprobe_path(), *LOCAL_INPUT_ONLY, "-v", "quiet", "-print_format", "json",
              "-show_entries", "format=duration", str(file_path)],
             capture_output=True, timeout=15,
         )
@@ -463,7 +463,7 @@ async def compute_videophash(file_path: Path) -> Optional[str]:
     """Stash-compatible sprite pHash (async, match path). None on any failure."""
     try:
         probe = await child_processes.spawn(
-            ffprobe_path(), "-v", "quiet", "-print_format", "json",
+            ffprobe_path(), *LOCAL_INPUT_ONLY, "-v", "quiet", "-print_format", "json",
             "-show_entries", "format=duration", str(file_path),
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
         )
@@ -526,7 +526,7 @@ async def _compute_frame_phash(file_path: Path) -> Optional[str]:
     try:
         # ── Step 1: get duration from ffprobe ────────────────────────────
         probe_cmd = [
-            ffprobe_path(), "-v", "quiet", "-print_format", "json",
+            ffprobe_path(), *LOCAL_INPUT_ONLY, "-v", "quiet", "-print_format", "json",
             "-show_entries", "format=duration",
             str(file_path),
         ]
@@ -547,7 +547,7 @@ async def _compute_frame_phash(file_path: Path) -> Optional[str]:
 
         # ── Step 2: extract one 32×32 greyscale frame ────────────────────
         frame_cmd = [
-            ffmpeg_path(), "-ss", str(seek), "-i", str(file_path),
+            ffmpeg_path(), *LOCAL_INPUT_ONLY, "-ss", str(seek), "-i", str(file_path),
             "-vframes", "1",
             "-vf", _PHASH_FRAME_VF,
             "-f", "rawvideo", "-pix_fmt", "gray",
@@ -590,7 +590,7 @@ def _compute_frame_phash_sync(file_path: Path) -> Optional[str]:
     """
     try:
         probe = subprocess.run(
-            [ffprobe_path(), "-v", "quiet", "-print_format", "json",
+            [ffprobe_path(), *LOCAL_INPUT_ONLY, "-v", "quiet", "-print_format", "json",
              "-show_entries", "format=duration", str(file_path)],
             capture_output=True, timeout=15,
         )
@@ -603,7 +603,7 @@ def _compute_frame_phash_sync(file_path: Path) -> Optional[str]:
         seek = duration * _PHASH_SEEK_FRACTION
 
         ff = subprocess.run(
-            [ffmpeg_path(), "-ss", str(seek), "-i", str(file_path),
+            [ffmpeg_path(), *LOCAL_INPUT_ONLY, "-ss", str(seek), "-i", str(file_path),
              "-vframes", "1",
              "-vf", _PHASH_FRAME_VF,
              "-f", "rawvideo", "-pix_fmt", "gray",

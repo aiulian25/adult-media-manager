@@ -370,7 +370,7 @@ CRASH_DRIVER = textwrap.dedent('''
     elif boundary == "between_link_and_unlink":
         real_unlink = Path.unlink
         def unlink(path, *a, **k):
-            if path == source:
+            if path.name == source.name:  # reached through its pinned folder (S2)
                 crash()
             return real_unlink(path, *a, **k)
         Path.unlink = unlink

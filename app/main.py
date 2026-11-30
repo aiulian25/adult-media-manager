@@ -40,7 +40,7 @@ from fastapi.responses import (FileResponse, HTMLResponse, Response,
                                StreamingResponse)
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.datastructures import Headers
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.core.detector import (
     detect, MediaType, is_video_file, is_subtitle_file,
@@ -53,7 +53,9 @@ from app.core.matcher import (
 from app.core.formatter import (
     apply_template, build_new_path, TEMPLATES, TEMPLATE_VARS, UnusableName, extract_template_vars,
 )
-from app.core.api_guard import ApiGuard, ApiGuardMiddleware, SESSION_COOKIE, SESSION_PATH
+from app.core.api_guard import (
+    ApiGuard, ApiGuardMiddleware, SESSION_COOKIE, SESSION_LIFETIME_SECONDS, SESSION_PATH,
+)
 from app.core.path_policy import FORBIDDEN_MESSAGE, is_path_allowed
 from app.core.renamer import (
     COLLISION_REFUSED, COLLISION_SKIPPED, TARGET_EXISTS_MESSAGE,
@@ -61,7 +63,7 @@ from app.core.renamer import (
     RenameAction, RenameResult,
     plan_companions, read_result_identity,
 )
-from app.core.history import CODE_BUSY, RenameHistory, HistoryEntry
+from app.core.history import CODE_BUSY, RenameHistory, HistoryEntry, entry_from_row
 from app.core.catalog import Catalog, file_generation
 from app.core.dedupe import (
     CODE_ALREADY_LINKED, CODE_CHANGED, CODE_CHANGED_DURING_VERIFY, CODE_ERROR,
@@ -71,15 +73,21 @@ from app.core.dedupe import (
     sha256_of_unchanged_file, snapshot_regular_file,
 )
 from app.core.file_commit import (
-    copy_attributes, create_sibling_temp, flush_to_disk, verify_size,
+    PRIVATE_FILE_MODE, UNREADABLE_COPY_MARK, copy_attributes, create_private_file, create_sibling_temp,
+    flush_to_disk, keep_unreadable_copy, verify_size,
 )
 from app.core.staging import StagingArea, WORK_FILE_PREFIX, prepare_staging
-from app.core.tools import ffmpeg_path, ffprobe_path, file_sha256, real_binary, tool_version
+from app.core.tools import (
+    LOCAL_INPUT_ONLY, ffmpeg_path, ffprobe_path, file_sha256, real_binary, tool_version,
+)
 from app.core.jobs import JobStore
 from app.core.review_sessions import ReviewSessionStore, RevisionConflict
 from app.core.watchers import WatchStore, poll_root, root_device
 from app.core import backup, metadata_merge, metadata_patch, provider_budget
-from app.core.sidecars import SIDECAR_ACTIONS, ForeignSidecarLink, write_sidecar_file
+from app.core.sidecars import (
+    ACTION_SIDECAR_REPLACED, SIDECAR_ACTIONS, SIDECAR_BACKUP_FOLDER, ForeignSidecarLink, is_sidecar_backup,
+    write_sidecar_file,
+)
 from app.core.image_fetcher import REASON_BAD_URL, ImageFetchRefused, fetch_image
 from app.core.operations import (
     ACTION_COPY, ACTION_DELETE, ACTION_HARDLINK, ACTION_LINK_TO_KEPT, ACTION_METADATA,
@@ -386,8 +394,9 @@ UNCERTAIN_ITEM_MESSAGE = "Interrupted during this file. Check both paths before 
 METADATA_PENDING_MESSAGE = "The file was renamed, but the operation was interrupted before its metadata was written."
 
 _SHUTDOWN_WAIT_SECONDS = 5.0
-_SIDECAR_BACKUP_DIR = DATA_DIR / "sidecar-backups"
+_SIDECAR_BACKUP_DIR = DATA_DIR / SIDECAR_BACKUP_FOLDER
 _STATE_BACKUP_DIR = DATA_DIR / "backups"
+_BACKUP_ARCHIVE_SUFFIX = ".zip"
 
 _path_claims = PathClaims()
 _tracked_tasks: set[asyncio.Task] = set()
@@ -740,19 +749,26 @@ _DEFAULT_THEME  = "default"
 _DEFAULT_EMBED_MODE = "embed"   # full ffmpeg remux + NFO — the universal path
 
 
+def _setting_text(name: str) -> str:
+    """A saved setting that should be text. Anything else, from a hand-edited or a
+    restored file, reads as unset instead of breaking the reader (S3)."""
+    value = _load_settings().get(name)
+    return value if isinstance(value, str) else ""
+
+
 def _effective_locale() -> str:
-    val = _load_settings().get("locale")
+    val = _setting_text("locale")
     return val if val in _ALLOWED_LOCALES else _DEFAULT_LOCALE
 
 
 def _effective_theme() -> str:
-    val = _load_settings().get("theme")
+    val = _setting_text("theme")
     return val if val in _ALLOWED_THEMES else _DEFAULT_THEME
 
 
 def _effective_embed_mode() -> str:
     from app.core.embedder import EMBED_MODES
-    val = _load_settings().get("embed_mode")
+    val = _setting_text("embed_mode")
     return val if val in EMBED_MODES else _DEFAULT_EMBED_MODE
 
 
@@ -764,7 +780,7 @@ _DEFAULT_PERFORMER_ORDER = "female_first"
 
 
 def _effective_performer_order() -> str:
-    val = _load_settings().get("performer_order")
+    val = _setting_text("performer_order")
     return val if val in _ALLOWED_PERFORMER_ORDERS else _DEFAULT_PERFORMER_ORDER
 
 
@@ -857,9 +873,12 @@ def _load_settings() -> dict:
 
 
 def _save_settings(data: dict) -> None:
-    """Atomically write settings to disk (temp-file swap)."""
+    """Atomically write settings to disk (temp-file swap), owner-only: they hold API keys."""
     tmp = _SETTINGS_FILE.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    tmp.unlink(missing_ok=True)
+    with create_private_file(tmp) as stream:
+        stream.write(json.dumps(data, indent=2).encode("utf-8"))
+    flush_to_disk(tmp)
     os.replace(str(tmp), str(_SETTINGS_FILE))
 
 
@@ -871,7 +890,7 @@ def _effective_key(env_var: str, settings_key: str) -> tuple[str | None, str | N
     env_val = os.getenv(env_var, "").strip()
     if env_val:
         return env_val, "env"
-    saved = _load_settings().get(settings_key, "").strip()
+    saved = _setting_text(settings_key).strip()
     if saved:
         return saved, "settings"
     return None, None
@@ -958,6 +977,7 @@ _protected_state_trees: tuple[Path, ...] = (
     _state_dir / "embed-tmp",
     _state_dir / "thumbnails",
     _STATE_BACKUP_DIR.resolve(),
+    _SIDECAR_BACKUP_DIR.resolve(),
     _EMBED_STAGING_DIR.resolve().parent,
 )
 
@@ -1091,6 +1111,22 @@ def _report_environment_settings() -> None:
     print(f"INFO: settings from the environment: {', '.join(shown) or 'none'}")
 
 
+def _make_private(path: Path) -> None:
+    try:
+        os.chmod(path, PRIVATE_FILE_MODE)
+    except FileNotFoundError:
+        return
+    except OSError as error:
+        print(f"WARNING: could not make {path.name} private to its owner: {error}")
+
+
+@app.on_event("startup")
+async def _make_secret_files_private():
+    """Settings and backups written before A10 kept the umask's mode, often world-readable."""
+    for path in (_SETTINGS_FILE, *_STATE_BACKUP_DIR.glob(f"*{_BACKUP_ARCHIVE_SUFFIX}")):
+        _make_private(path)
+
+
 @app.on_event("startup")
 async def _start_watching_folders():
     """R02: poll watched folders in the background until shutdown. Not one of the
@@ -1220,10 +1256,28 @@ async def shutdown():
         await stashdb.close()
 
 
+# The page runs only its own script files, so markup that provider text smuggles
+# into the page can't execute (A13). Inline style attributes stay allowed because
+# the markup uses them; provider artwork is shown from its own https CDN.
+_SECURITY_POLICY_HEADER = "Content-Security-Policy"
+_CONTENT_SECURITY_POLICY = "; ".join((
+    "default-src 'self'",
+    "script-src 'self'",
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data: blob: https:",
+    "connect-src 'self'",
+    "font-src 'self'",
+    "object-src 'none'",
+    "base-uri 'none'",
+    "frame-ancestors 'none'",
+    "form-action 'self'",
+))
+
+
 @app.get("/")
 async def index():
     """Serve the main web UI, with cache-busting tokens on its asset URLs."""
-    return HTMLResponse(_render_index())
+    return HTMLResponse(_render_index(), headers={_SECURITY_POLICY_HEADER: _CONTENT_SECURITY_POLICY})
 
 
 @app.get("/Adult%20Media%20Manager.png")
@@ -1249,8 +1303,38 @@ async def logo():
 
 # ─── Models ────────────────────────────────────────────────────────────
 
+# Several picked paths travel joined by commas, and each of them is absolute, so
+# only a comma right before a "/" separates two. A file or folder whose name has
+# commas ("Ann, Bea - Studio") is one path, and so is anything that exists (A08).
+_SCAN_PATH_SEPARATOR = re.compile(r",\s*(?=/)")
+
+
+def _split_scan_paths(value: str) -> list[str]:
+    if Path(value).expanduser().exists():
+        return [value]
+    return [part.strip() for part in _SCAN_PATH_SEPARATOR.split(value) if part.strip()]
+
+
+SCAN_PATH_REQUIRED_MESSAGE = "Choose a folder or files to scan."
+SCAN_PATHS_MISSING_MESSAGE = "None of the provided paths exist"
+
+
+def _allowed_existing_paths(paths: list[str]) -> list[str]:
+    """The allowed ones among several picked paths. The allowlist comes first, so a
+    refusal can't reveal what exists elsewhere; at least one must exist."""
+    allowed = [path for path in paths if _is_allowed_path(Path(path).expanduser())]
+    if not allowed:
+        raise ValueError(FORBIDDEN_MESSAGE)
+    if not any(Path(path).expanduser().exists() for path in allowed):
+        raise ValueError(SCAN_PATHS_MISSING_MESSAGE)
+    return allowed
+
+
 class ScanRequest(BaseModel):
-    path: str
+    path: str = ""
+    # Several picked paths, each exactly as given, so a comma in a name can't split
+    # one (A08). `path` stays for typed paths and older clients.
+    paths: list[str] = []
     recursive: bool = True
     # Incremental rescan (review item R1): when true, files the catalog already
     # records as organised by AMM are excluded from the results, so a re-scan of a
@@ -1265,23 +1349,29 @@ class ScanRequest(BaseModel):
     @field_validator("path")
     @classmethod
     def validate_path(cls, v: str) -> str:
-        # Comma-separated file list — validate each part individually. The
-        # allowlist comes first so a refusal can't reveal what exists elsewhere.
-        if ',' in v:
-            parts = [p.strip() for p in v.split(',') if p.strip()]
-            allowed = [p for p in parts if _is_allowed_path(Path(p).expanduser())]
-            if not allowed:
-                raise ValueError(FORBIDDEN_MESSAGE)
-            missing = [p for p in allowed if not Path(p).expanduser().exists()]
-            if len(missing) == len(allowed):
-                raise ValueError(f"None of the provided paths exist")
-            return ",".join(allowed)
+        if not v:
+            return v                      # `paths` carries the request; needs_a_path checks one is there
+        # Several paths typed into one value — validate each one.
+        parts = _split_scan_paths(v)
+        if len(parts) > 1:
+            return ",".join(_allowed_existing_paths(parts))
         if not _is_allowed_path(Path(v).expanduser()):
             raise ValueError(FORBIDDEN_MESSAGE)
         p = Path(v).expanduser().resolve()
         if not p.exists():
             raise ValueError(f"Path does not exist: {v}")
         return str(p)
+
+    @field_validator("paths")
+    @classmethod
+    def validate_paths(cls, paths: list[str]) -> list[str]:
+        return _allowed_existing_paths(paths) if paths else paths
+
+    @model_validator(mode="after")
+    def needs_a_path(self):
+        if not self.path and not self.paths:
+            raise ValueError(SCAN_PATH_REQUIRED_MESSAGE)
+        return self
 
 
 class MatchRequest(BaseModel):
@@ -1630,7 +1720,7 @@ def _probe_duration_seconds(path: Path) -> Optional[float]:
     """
     try:
         out = subprocess.run(
-            [ffprobe_path(), "-v", "error", "-show_entries", "format=duration",
+            [ffprobe_path(), *LOCAL_INPUT_ONLY, "-v", "error", "-show_entries", "format=duration",
              "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
             capture_output=True, text=True, timeout=8,
         )
@@ -1690,16 +1780,17 @@ def _resolve_scan_paths_req(req: "ScanRequest") -> tuple[list[Path], Optional[st
     and the streaming ``/api/scan-stream`` so the two never diverge in what they
     enumerate.
     """
-    if ',' in req.path:
-        # A comma-separated list may mix files AND directories — the native OS
+    parts = req.paths or _split_scan_paths(req.path)
+    if len(parts) > 1:
+        # Several picked paths may mix files AND directories — the native OS
         # picker (deb/AppImage) returns multiple folders, multiple files, or a
         # mix. Expand each directory into its media candidates (honouring
         # ``recursive``) instead of dropping it; a bare directory entry would
         # otherwise be skipped by _build_file_entry's is_file() check.
         out: list[Path] = []
-        for raw in req.path.split(','):
-            p = Path(raw.strip())
-            if not raw.strip() or not p.exists():
+        for raw in parts:
+            p = Path(raw)
+            if not p.exists():
                 continue
             if p.is_dir():
                 try:
@@ -1710,7 +1801,7 @@ def _resolve_scan_paths_req(req: "ScanRequest") -> tuple[list[Path], Optional[st
             else:
                 out.append(p)
         return _within_policy(out), None
-    base = Path(req.path)
+    base = Path(parts[0])
     if base.is_file():
         return [base], None
     if base.is_dir():
@@ -1720,7 +1811,7 @@ def _resolve_scan_paths_req(req: "ScanRequest") -> tuple[list[Path], Optional[st
         except (OSError, PermissionError) as e:
             return [], f"Cannot access directory: {e}"
         return _within_policy(paths), None
-    return [], f"Path not found: {req.path}"
+    return [], f"Path not found: {parts[0]}"
 
 
 _SCAN_MEDIA_EXTS = VIDEO_EXTENSIONS | SUBTITLE_EXTENSIONS
@@ -3890,7 +3981,7 @@ def _clear_global_tags_args(file_path: Path) -> list[str]:
     """
     try:
         probe = subprocess.run(
-            [ffprobe_path(), "-v", "error", "-show_entries", "format_tags",
+            [ffprobe_path(), *LOCAL_INPUT_ONLY, "-v", "error", "-show_entries", "format_tags",
              "-of", "json", str(file_path)],
             capture_output=True, text=True, timeout=_TAG_PROBE_TIMEOUT_S, check=True)
         tag_names = json.loads(probe.stdout).get("format", {}).get("tags", {})
@@ -4059,7 +4150,7 @@ def _container_write_problem(file_path: Path) -> Optional[str]:
     """Why the remux can't rewrite this file, judged by what the file really is."""
     try:
         probe = subprocess.run(
-            [ffprobe_path(), "-v", "error", "-show_entries", "format=format_name",
+            [ffprobe_path(), *LOCAL_INPUT_ONLY, "-v", "error", "-show_entries", "format=format_name",
              "-of", "json", str(file_path)],
             capture_output=True, text=True, timeout=_STREAM_PROBE_TIMEOUT_S, check=True)
         format_name = json.loads(probe.stdout).get("format", {}).get("format_name")
@@ -4072,7 +4163,7 @@ def _read_stream_inventory(file_path: Path) -> Optional[dict]:
     """A file's streams and chapters, or None if they can't be read."""
     try:
         probe = subprocess.run(
-            [ffprobe_path(), "-v", "error", "-show_streams", "-show_chapters",
+            [ffprobe_path(), *LOCAL_INPUT_ONLY, "-v", "error", "-show_streams", "-show_chapters",
              "-of", "json", str(file_path)],
             capture_output=True, text=True, timeout=_STREAM_PROBE_TIMEOUT_S, check=True)
         summary = summarize_streams(json.loads(probe.stdout))
@@ -4639,8 +4730,21 @@ async def embed_status(job_id: str):
 
 # ─── Browser login ────────────────────────────────────────────────────
 
-_SESSION_COOKIE_MAX_AGE_S = 30 * 24 * 3600
 _FAILED_LOGIN_DELAY_S = 1.0   # slows guessing; the event loop stays free
+# The delay alone doesn't stop guesses sent in parallel, so each client gets a few
+# wrong tokens per window and is then told to wait (A16).
+_FAILED_LOGIN_LIMIT = 10
+_FAILED_LOGIN_WINDOW_S = 600
+_TOO_MANY_LOGINS_STATUS = 429
+_WRONG_TOKEN_MESSAGE = "Wrong access token"
+_TOO_MANY_LOGINS_MESSAGE = "Too many wrong access tokens. Wait a few minutes before trying again."
+_failed_logins: dict[str, list[float]] = {}
+
+
+def _recent_failed_logins(client: str, now: float) -> list[float]:
+    recent = [failed_at for failed_at in _failed_logins.get(client, []) if now - failed_at < _FAILED_LOGIN_WINDOW_S]
+    _failed_logins[client] = recent
+    return recent
 
 
 class SessionRequest(BaseModel):
@@ -4652,14 +4756,26 @@ async def create_session(req: SessionRequest, request: Request, response: Respon
     """Exchange AMM_API_TOKEN for an HttpOnly cookie, so page code never holds it."""
     if not _api_guard.token:
         return
+    client = request.client.host if request.client else ""
+    failures = _recent_failed_logins(client, _time.time())
+    if len(failures) >= _FAILED_LOGIN_LIMIT:
+        raise HTTPException(status_code=_TOO_MANY_LOGINS_STATUS, detail=_TOO_MANY_LOGINS_MESSAGE)
     if not _api_guard.token_matches(req.token):
+        failures.append(_time.time())
         await asyncio.sleep(_FAILED_LOGIN_DELAY_S)
-        raise HTTPException(status_code=401, detail="Wrong access token")
+        raise HTTPException(status_code=401, detail=_WRONG_TOKEN_MESSAGE)
     is_https = (request.url.scheme == "https"
                 or request.headers.get("x-forwarded-proto") == "https")
-    response.set_cookie(SESSION_COOKIE, _api_guard.session_value(), httponly=True,
+    response.set_cookie(SESSION_COOKIE, _api_guard.issue_session(), httponly=True,
                         samesite="strict", secure=is_https,
-                        max_age=_SESSION_COOKIE_MAX_AGE_S, path="/")
+                        max_age=SESSION_LIFETIME_SECONDS, path="/")
+
+
+@app.delete(SESSION_PATH, status_code=204)
+async def sign_out(request: Request, response: Response):
+    """End this browser's session on the server, not only in the browser (A16)."""
+    _api_guard.end_session(request.cookies.get(SESSION_COOKIE, ""))
+    response.delete_cookie(SESSION_COOKIE, path="/")
 
 
 # ─── Settings Endpoints ────────────────────────────────────────────────
@@ -5028,6 +5144,7 @@ REVIEW_CONFLICT_CODE = "revision_conflict"
 
 class ReviewState(BaseModel):
     scan_path: str = ""
+    scan_paths: list[str] = []      # picked paths, each whole (A08)
     scanned_files: list[dict] = []
     selected_scanned: list[int] = []
     matched_results: list[dict] = []
@@ -5162,6 +5279,10 @@ def _is_arrival_candidate(path: Path) -> bool:
 
 def _poll_watched_folders() -> None:
     for root in _watch_store.roots():
+        # Folders are checked when added, but a restored archive can carry its own,
+        # and walking one outside the allowed folders would list what is there (S3).
+        if not _is_allowed_path(Path(root["path"])):
+            continue
         try:
             poll_root(_watch_store, root, is_media=_is_arrival_candidate, organized=_organized_paths,
                       now=_time.time(), stable_seconds=_WATCH_STABLE_SECONDS, max_files=_WATCH_MAX_FILES)
@@ -5573,16 +5694,35 @@ class _JsonStore:
         # Set by mutate(defer=True): the in-memory value has moved ahead of the
         # file and someone must call flush(). See mutate() for why that exists.
         self._dirty = False
+        # False when the file couldn't be read and no copy of it could be kept:
+        # then nothing is ever written over it (A11).
+        self._writable = True
 
     def _ensure_loaded_locked(self):
+        """Load the file once. One that can't be used is copied aside before the
+        store starts empty, so no write can erase what it held (A11)."""
         if self._cache is not None:
             return
+        default = self._default_factory()
+        self._cache = default
         try:
             data = json.loads(self._path.read_text(encoding="utf-8"))
-        except Exception:
-            data = None
-        default = self._default_factory()
-        self._cache = data if isinstance(data, type(default)) else default
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError) as error:
+            self._start_empty(f"it could not be read ({error})")
+            return
+        if not isinstance(data, type(default)):
+            self._start_empty(f"it holds a {type(data).__name__}")
+            return
+        self._cache = data
+
+    def _start_empty(self, reason: str) -> None:
+        """Keep a copy of the unusable file, then save the empty store over it, so the
+        next start finds a good file. Without a copy, the file is never written over."""
+        self._writable = keep_unreadable_copy(self._path, f"{reason}, so the app starts it empty") is not None
+        if self._writable:
+            self._write_locked()
 
     def get(self):
         """Return a deep copy of the value (callers may freely mutate it)."""
@@ -5637,14 +5777,53 @@ class _JsonStore:
             return True
 
     def _write_locked(self):
+        if not self._writable:
+            print(f"WARNING: {self._path.name} is not saved: it could not be read and no copy of it could be kept.")
+            return
         self._path.parent.mkdir(parents=True, exist_ok=True)
         tmp = Path(str(self._path) + ".tmp")
         tmp.write_text(json.dumps(self._cache, ensure_ascii=False), encoding="utf-8")
+        flush_to_disk(tmp)
         os.replace(tmp, self._path)
         # Whatever was pending is now on disk — an ordinary (non-deferred) write
         # by any other caller therefore doubles as a flush.
         self._dirty = False
 
+
+# Browser sessions (A16): kept in the data folder so they outlive a restart. The
+# store holds hashes of the session ids, never the ids themselves.
+_api_guard.sessions = _JsonStore(DATA_DIR / "sessions.json", dict)
+
+# Copies of state files the app could not read, that the page has already reported (A11).
+_unreadable_seen_store = _JsonStore(DATA_DIR / "unreadable_seen.json", list)
+
+
+def _unreported_unreadable_copies() -> list[str]:
+    seen = set(_unreadable_seen_store.get())
+    return sorted(path.name for path in DATA_DIR.glob(f"*{UNREADABLE_COPY_MARK}*") if path.name not in seen)
+
+
+@app.get("/api/state/unreadable")
+async def unreadable_state_files():
+    """State files that could not be read and were copied aside, not yet reported (A11)."""
+    return {"copies": _unreported_unreadable_copies(), "folder": str(DATA_DIR)}
+
+
+@app.post("/api/state/unreadable/acknowledge", status_code=204)
+async def acknowledge_unreadable_state_files():
+    reported = _unreported_unreadable_copies()
+
+    def remember(seen: list) -> bool:
+        seen.extend(reported)
+        return bool(reported)
+    _unreadable_seen_store.mutate(remember)
+
+
+@app.on_event("startup")
+async def _read_every_store():
+    """Read each store now, so a damaged one is found before the page asks (A11)."""
+    for store in (*_BACKUP_JSON_STORES.values(), _api_guard.sessions, _unreadable_seen_store):
+        store.get()
 
 USER_TAGS_FILE = DATA_DIR / "user_tags.json"
 _user_tags_store = _JsonStore(USER_TAGS_FILE, list)
@@ -6079,21 +6258,31 @@ def _site_alias_learn(alias: str, canonical: str) -> None:
 _PERFORMER_IMAGES_FILE = DATA_DIR / "performer_images.json"
 _performer_images_store = _JsonStore(_PERFORMER_IMAGES_FILE, dict)
 _PERFORMER_IMAGES_MAX = 10000   # sanity cap — ~1 URL per performer ever seen
+_PERFORMER_IMAGE_URL_MAX = 500
+_PERFORMER_IMAGE_SCHEMES = ("http://", "https://")
+
+
+def _usable_image_url(value) -> Optional[str]:
+    """A portrait URL fit for an NFO: web text of sane length. Checked when stored and
+    again when read, since a restored or hand-edited store can hold anything (S3)."""
+    url = value.strip() if isinstance(value, str) else ""
+    if not url or len(url) > _PERFORMER_IMAGE_URL_MAX or not url.lower().startswith(_PERFORMER_IMAGE_SCHEMES):
+        return None
+    return url
 
 
 def _performer_image_lookup(name: str) -> Optional[str]:
     """Resolve a performer name to a stored portrait URL (or None)."""
     if not name:
         return None
-    return _performer_images_store.get_key(_perf_normalize(str(name)))
+    return _usable_image_url(_performer_images_store.get_key(_perf_normalize(str(name))))
 
 
 def _performer_image_learn(name: str, image_url) -> None:
     """Persist one performer→portrait mapping (validated, capped, idempotent)."""
     key = _perf_normalize(str(name or ""))
-    url = str(image_url or "").strip()
-    if (not key or not url or len(url) > 500
-            or not url.lower().startswith(("http://", "https://"))):
+    url = _usable_image_url(image_url)
+    if not key or not url:
         return
 
     def _apply(cache: dict) -> bool:
@@ -6373,7 +6562,7 @@ def extract_thumbnails(request: ThumbnailRequest):
     try:
         # Get video duration first
         probe_cmd = [
-            ffprobe_path(), "-v", "error",
+            ffprobe_path(), *LOCAL_INPUT_ONLY, "-v", "error",
             "-show_entries", "format=duration",
             "-of", "default=noprint_wrappers=1:nokey=1",
             str(file_path)
@@ -6398,7 +6587,7 @@ def extract_thumbnails(request: ThumbnailRequest):
 
             # One decode, two files: the preview and the full-size poster.
             ffmpeg_cmd = [
-                ffmpeg_path(), "-hide_banner", "-loglevel", "error", "-y",
+                ffmpeg_path(), *LOCAL_INPUT_ONLY, "-hide_banner", "-loglevel", "error", "-y",
                 "-ss", str(timestamp),
                 "-i", str(file_path),
                 "-filter_complex",
@@ -6641,6 +6830,7 @@ def write_nfo(file_path: Path, metadata: dict) -> None:
         if height:
             ET.SubElement(video, "height").text = str(height)
 
+    metadata_patch.drop_invalid_xml_characters(root)
     tree = ET.ElementTree(root)
     ET.indent(tree, space="  ")
     nfo_path = file_path.with_suffix(".nfo")
@@ -6993,7 +7183,7 @@ async def _embed_metadata_staged(file_path: Path, metadata: dict, ext: str,
         if stage_cb:
             stage_cb(_STAGE_MUXING)
         cmd = [
-            ffmpeg_path(), "-hide_banner", "-loglevel", "error", "-y",
+            ffmpeg_path(), *LOCAL_INPUT_ONLY, "-hide_banner", "-loglevel", "error", "-y",
             "-progress", "pipe:1", "-nostats",
             "-i", str(file_path),
             *remux_stream_arguments(inventory, out_suffix),
@@ -7382,7 +7572,7 @@ def _read_container_tags(path: Path) -> dict:
     """What the file's container tags say about each patchable field."""
     try:
         probe = subprocess.run(
-            [ffprobe_path(), "-v", "error", "-show_entries", "format_tags", "-of", "json", str(path)],
+            [ffprobe_path(), *LOCAL_INPUT_ONLY, "-v", "error", "-show_entries", "format_tags", "-of", "json", str(path)],
             capture_output=True, text=True, timeout=_PATCH_PROBE_TIMEOUT_S, stdin=subprocess.DEVNULL)
         tags = json.loads(probe.stdout or "{}").get("format", {}).get("tags", {})
     except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
@@ -7548,6 +7738,12 @@ BACKUP_TOO_LARGE_MESSAGE = "The file is larger than any backup this app makes."
 BACKUP_NEWER_SCHEMA_MESSAGE = "{store} was saved by a newer version of the app. Update the app first."
 BACKUP_STORE_DAMAGED_MESSAGE = "{store} in the backup is damaged."
 BACKUP_RESTORE_FAILED_MESSAGE = "The restore failed, so the state from before it was put back: {reason}"
+BACKUP_FOREIGN_UNDO_MESSAGE = ("The backup's history points at files outside its own undo copies, "
+                               "which a backup this app made never does.")
+BACKUP_UNSIGNED_MESSAGE = ("This backup was not made by this app here, or it was changed after it was made. "
+                           "Confirm that you trust it to restore it.")
+# Signs this installation's backups (A18). It stays in the data folder and is never backed up.
+_BACKUP_SIGNING_KEY_FILE = DATA_DIR / "backup-signing.key"
 
 
 def _state_is_busy() -> bool:
@@ -7565,7 +7761,7 @@ def _backup_file(name: str) -> Path:
 
 def _new_backup_path(kind: str) -> Path:
     _STATE_BACKUP_DIR.mkdir(parents=True, exist_ok=True)
-    return _STATE_BACKUP_DIR / f"{kind}-{_time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}.zip"
+    return _STATE_BACKUP_DIR / f"{kind}-{_time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}{_BACKUP_ARCHIVE_SUFFIX}"
 
 
 def _create_backup(kind: str, include_secrets: bool) -> dict:
@@ -7596,7 +7792,7 @@ def _create_backup(kind: str, include_secrets: bool) -> dict:
                     members[f"{backup.SIDECAR_FOLDER}/{copy_file.name}"] = copy_file
         manifest = backup.write_archive(destination, members, {
             "app_version": APP_VERSION, "created_at": _time.time(), "secrets_included": include_secrets,
-            "data_dir": str(DATA_DIR.resolve())})
+            "data_dir": str(DATA_DIR.resolve())}, key=backup.signing_key(_BACKUP_SIGNING_KEY_FILE))
     return {"name": destination.name, **_backup_summary(manifest, destination)}
 
 
@@ -7609,7 +7805,8 @@ def _list_backups() -> list[dict]:
     if not _STATE_BACKUP_DIR.is_dir():
         return []
     listed = []
-    for path in sorted(_STATE_BACKUP_DIR.glob("*.zip"), key=lambda found: found.stat().st_mtime, reverse=True):
+    for path in sorted(_STATE_BACKUP_DIR.glob(f"*{_BACKUP_ARCHIVE_SUFFIX}"),
+                       key=lambda found: found.stat().st_mtime, reverse=True):
         try:
             listed.append({"name": path.name, **_backup_summary(backup.read_manifest(path, _BACKUP_STORE_NAMES), path)})
         except backup.ArchiveRefused as refused:
@@ -7650,7 +7847,22 @@ def _json_records(path: Path) -> Optional[int]:
         return None
 
 
-def _check_extracted(work: Path) -> list[str]:
+def _restored_history_rows(work: Path, manifest: dict):
+    """The archive's history rows, with replaced sidecars' undo copies moved to this data folder."""
+    rows = _read_json(work / _BACKUP_HISTORY) if (work / _BACKUP_HISTORY).is_file() else []
+    if not isinstance(rows, list):
+        return None
+    return backup.remap_sidecar_backups(rows, str(Path(manifest.get("data_dir", "")) / backup.SIDECAR_FOLDER),
+                                        _SIDECAR_BACKUP_DIR)
+
+
+def _points_outside_undo_copies(row: dict) -> bool:
+    """A restored row whose revert would copy over a sidecar from anywhere but the undo copies (A18)."""
+    return row.get("action") == ACTION_SIDECAR_REPLACED and not is_sidecar_backup(
+        Path(str(row.get("old_path") or "")), _SIDECAR_BACKUP_DIR)
+
+
+def _check_extracted(work: Path, manifest: dict) -> list[str]:
     """Why the extracted archive cannot be restored here; empty when it can."""
     problems = []
     for name in _BACKUP_DATABASES:
@@ -7668,11 +7880,11 @@ def _check_extracted(work: Path) -> list[str]:
         archived = work / name
         if archived.is_file() and not isinstance(_read_json(archived), type(store.get())):
             problems.append(BACKUP_STORE_DAMAGED_MESSAGE.format(store=name))
-    history_rows = _read_json(work / _BACKUP_HISTORY) if (work / _BACKUP_HISTORY).is_file() else []
-    try:
-        [HistoryEntry(**row) for row in history_rows]
-    except TypeError:
+    history_rows = _restored_history_rows(work, manifest)
+    if history_rows is None or any(entry_from_row(row) is None for row in history_rows):
         problems.append(BACKUP_STORE_DAMAGED_MESSAGE.format(store=_BACKUP_HISTORY))
+    elif any(_points_outside_undo_copies(row) for row in history_rows):
+        problems.append(BACKUP_FOREIGN_UNDO_MESSAGE)
     if not isinstance(_read_json(work / _BACKUP_SETTINGS), dict):
         problems.append(BACKUP_STORE_DAMAGED_MESSAGE.format(store=_BACKUP_SETTINGS))
     return problems
@@ -7690,7 +7902,7 @@ def _preview_backup(path: Path) -> dict:
     with tempfile.TemporaryDirectory(dir=_STATE_BACKUP_DIR) as work_folder:
         work = Path(work_folder)
         manifest = backup.extract_archive(path, work, _BACKUP_STORE_NAMES)
-        problems = _check_extracted(work)
+        problems = _check_extracted(work, manifest)
         stores = []
         for name in _BACKUP_DATABASES:
             archived = backup.table_counts(work / name) if (work / name).is_file() and not problems else {}
@@ -7703,7 +7915,8 @@ def _preview_backup(path: Path) -> dict:
         sidecars = sum(1 for name in manifest["files"] if name.startswith(f"{backup.SIDECAR_FOLDER}/"))
         return {"name": path.name, **_backup_summary(manifest, path), "current_version": APP_VERSION,
                 "stores": stores, "roots": _root_review(_recorded_paths(work)) if not problems else [],
-                "sidecar_copies": sidecars, "problems": problems, "busy": _state_is_busy()}
+                "sidecar_copies": sidecars, "problems": problems, "busy": _state_is_busy(),
+                "signed": backup.is_signed_by(manifest, backup.signing_key(_BACKUP_SIGNING_KEY_FILE))}
 
 
 def _replace_contents(cache, data) -> bool:
@@ -7725,10 +7938,7 @@ def _apply_extracted(work: Path, manifest: dict) -> None:
             data = _read_json(work / name)
             store.mutate(lambda cache: _replace_contents(cache, data))
     if (work / _BACKUP_HISTORY).is_file():
-        rows = backup.remap_sidecar_backups(_read_json(work / _BACKUP_HISTORY),
-                                            str(Path(manifest.get("data_dir", "")) / backup.SIDECAR_FOLDER),
-                                            _SIDECAR_BACKUP_DIR)
-        history.replace_all(rows)
+        history.replace_all(_restored_history_rows(work, manifest))
     _save_settings(backup.restored_settings(_read_json(work / _BACKUP_SETTINGS), _load_settings()))
     copies = [name for name in manifest["files"] if name.startswith(f"{backup.SIDECAR_FOLDER}/")]
     if copies:
@@ -7746,17 +7956,20 @@ def _restore_from(path: Path) -> None:
         _apply_extracted(work, manifest)
 
 
-def _restore_backup(path: Path) -> dict:
-    """Restore the archive's state, after saving the current state to roll back to."""
+def _restore_backup(path: Path, trust_unsigned: bool = False) -> dict:
+    """Restore the archive's state, after saving the current state to roll back to. An
+    archive this installation didn't sign is restored only when the user trusts it."""
     global tpdb, stashdb
     if _state_is_busy():
         raise HTTPException(status_code=409, detail=BACKUP_BUSY_MESSAGE)
     with tempfile.TemporaryDirectory(dir=_STATE_BACKUP_DIR) as work_folder:
         work = Path(work_folder)
         manifest = backup.extract_archive(path, work, _BACKUP_STORE_NAMES)
-        problems = _check_extracted(work)
+        problems = _check_extracted(work, manifest)
         if problems:
             raise HTTPException(status_code=422, detail=" ".join(problems))
+        if not trust_unsigned and not backup.is_signed_by(manifest, backup.signing_key(_BACKUP_SIGNING_KEY_FILE)):
+            raise HTTPException(status_code=422, detail=BACKUP_UNSIGNED_MESSAGE)
         settings_before = _load_settings()
         rollback = _create_backup(_BACKUP_KIND_BEFORE_RESTORE, include_secrets=False)
         try:
@@ -7776,6 +7989,8 @@ class BackupRequest(BaseModel):
 
 class BackupNameRequest(BaseModel):
     name: str
+    # Restore an archive this installation didn't sign: from another machine, or edited.
+    trust_unsigned: bool = False
 
 
 # ponytail: backup and restore run on the event loop, so no other request can
@@ -7807,7 +8022,7 @@ async def upload_backup(request: Request):
     partial = destination.with_name(destination.name + ".partial")
     try:
         received = 0
-        with open(partial, "xb") as stream:
+        with create_private_file(partial) as stream:
             async for chunk in request.stream():
                 received += len(chunk)
                 if received > _BACKUP_UPLOAD_MAX_BYTES:
@@ -7841,7 +8056,7 @@ async def delete_backup(req: BackupNameRequest):
 @app.post("/api/backups/restore")
 async def restore_backup(req: BackupNameRequest):
     try:
-        return _restore_backup(_backup_file(req.name))
+        return _restore_backup(_backup_file(req.name), req.trust_unsigned)
     except backup.ArchiveRefused as refused:
         raise HTTPException(status_code=422, detail=str(refused)) from None
 

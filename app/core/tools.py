@@ -29,6 +29,12 @@ _HASH_CHUNK_BYTES = 1 << 20
 _LAUNCHED_BINARY_SUFFIX = ".bin"
 
 
+# Media is opened as a local file only, so a file that is really a playlist can't
+# make FFmpeg fetch URLs (A21). FFmpeg 8 refuses that by itself; this keeps it so
+# if its defaults ever change. Goes right after the program, before the one input.
+LOCAL_INPUT_ONLY = ("-protocol_whitelist", "file,pipe")
+
+
 def ffmpeg_path() -> str:
     return os.environ.get("AMM_FFMPEG") or "ffmpeg"
 

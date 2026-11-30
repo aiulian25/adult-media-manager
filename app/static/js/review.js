@@ -29,6 +29,7 @@ let _reviewSaving = false;
 function _reviewState() {
     return {
         scan_path: scanPath.value,
+        scan_paths: pickedScanPaths,
         scanned_files: scannedFiles,
         selected_scanned: [...selectedScannedIndices],
         matched_results: matchedResults,
@@ -46,7 +47,7 @@ function _reviewBusy() {
 }
 
 function _reviewDefaultName(state) {
-    const first = (state.scan_path || '').split(',')[0].trim().replace(/\/+$/, '');
+    const first = firstScanPath(state.scan_path).replace(/\/+$/, '');
     const name = first.slice(first.lastIndexOf('/') + 1) || t('review.untitled');
     return `${name} · ${new Date().toLocaleString()}`;
 }
@@ -126,7 +127,7 @@ async function _reviewSaveRevision(json) {
 /** Put a saved review on screen. Files changed or gone since it was saved lose
  *  their match, so a replaced file never inherits the decision made for the old one. */
 function _reviewApply(state, stale) {
-    scanPath.value = state.scan_path || '';
+    setScanPaths(state.scan_paths && state.scan_paths.length ? state.scan_paths : [state.scan_path || '']);
     scannedFiles = state.scanned_files || [];
     matchedResults = state.matched_results || [];
     matchFilter = state.match_filter || 'all';

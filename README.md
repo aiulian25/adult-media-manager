@@ -267,7 +267,7 @@ The toolbar picker applies to the current session; the persistent default is set
 
 ### Review Queue & Confidence
 
-Each match shows a colour-coded confidence band (High ≥ 80 · Medium 50–79 · Low < 50) plus provenance badges (**Fingerprint hit** or **Perceptual match**, which are strong hints rather than proof and go to review when several scenes share the fingerprint or the file's details disagree, **Cached**, **Confirmed**). The filter bar lets you triage at scale: batch-confirm the **high** band, then spend your attention on the **review** band. Confirming or renaming a match records it in the cache so a future rescan trusts it automatically.
+Each match shows a colour-coded confidence band (High ≥ 80 · Medium 50–79 · Low < 50; a high score that rests on little evidence, such as the title and duration alone, shows as Medium) plus provenance badges (**Fingerprint hit** or **Perceptual match**, which are strong hints rather than proof and go to review when several scenes share the fingerprint or the file's details disagree, **Cached**, **Confirmed**). The filter bar lets you triage at scale: batch-confirm the **high** band, then spend your attention on the **review** band. Confirming or renaming a match records it in the cache so a future rescan trusts it automatically.
 
 ### Drag & Drop
 

@@ -1255,17 +1255,18 @@ function _finishEmbedPolling(warnings, gen) {
     const extra = document.createElement('div');
     extra.className = 'glass-panel';
     extra.style.cssText = 'padding:16px;margin-top:12px;border:1px solid rgba(240,165,0,.35)';
+    const warningsHtml = warnings.map(w => `
+                <div style="font-size:.8rem;line-height:1.5">
+                    <span style="color:var(--text-muted)">${escapeHtml(w.path)}</span><br>
+                    <span style="color:var(--warning,#f0a500)">${escapeHtml(w.warning)}</span>
+                </div>
+            `).join('');
     extra.innerHTML = `
         <h4 style="margin:0 0 10px;color:var(--warning,#f0a500)">
             ⚠ ${escapeHtml(t('rename.embed_warnings_title', { n: warnings.length }))}
         </h4>
         <div style="display:flex;flex-direction:column;gap:6px">
-            ${warnings.map(w => `
-                <div style="font-size:.8rem;line-height:1.5">
-                    <span style="color:var(--text-muted)">${escapeHtml(w.path)}</span><br>
-                    <span style="color:var(--warning,#f0a500)">${escapeHtml(w.warning)}</span>
-                </div>
-            `).join('')}
+            ${warningsHtml}
         </div>
     `;
     resultsContainer.appendChild(extra);

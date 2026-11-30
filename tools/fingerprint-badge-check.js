@@ -33,6 +33,7 @@ const sandbox = {
     t: (key, values = {}) => (locale[key] || key).replace(/\{(\w+)\}/g, (_, name) => values[name] ?? ''),
     escapeHtml: s => String(s),
     MATCH_REVIEW_COVERAGE_MIN: 0.5,
+    CONFIDENCE_HIGH_MIN: 80,
     matchedResults: [], selectedMatchIndices: new Set(), displayMatches() {}, showToast() {},
 };
 vm.createContext(sandbox);

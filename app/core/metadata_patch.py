@@ -16,6 +16,7 @@ container tags the same way the full writers map them (``write_nfo`` and
 ``embedder.ffmpeg_metadata_args``).
 """
 
+import re
 import xml.etree.ElementTree as ET
 from typing import Optional
 
@@ -35,6 +36,9 @@ _TAG_NAMES = {
     "description": ("description", "synopsis"),
 }
 _LIST_FIELDS = ("performers", "tags")
+# XML 1.0 allows only tab, newline, carriage return and these ranges. Provider text
+# with any other control character made an NFO that no player could parse (A17).
+_INVALID_XML_CHARACTERS = re.compile("[^\t\n\r\u0020-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]")
 
 
 def normal(value):
@@ -137,9 +141,18 @@ def patch_nfo(existing_xml: str, after: dict, changes: list[str]) -> str:
             return node
 
         _replace_all(root, "actor", after["performers"] or [], actor)
+    drop_invalid_xml_characters(root)
     tree = ET.ElementTree(root)
     ET.indent(tree, space="  ")
     return '<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(root, encoding="unicode") + "\n"
+
+
+def drop_invalid_xml_characters(root) -> None:
+    """Remove the characters XML 1.0 forbids from every text and attribute under ``root``."""
+    for element in root.iter():
+        if element.text:
+            element.text = _INVALID_XML_CHARACTERS.sub("", element.text)
+        element.attrib = {key: _INVALID_XML_CHARACTERS.sub("", value) for key, value in element.attrib.items()}
 
 
 def remux_bytes_written(size: Optional[int]) -> int:

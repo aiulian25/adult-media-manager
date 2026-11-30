@@ -15,8 +15,9 @@ function showToast(title, message, type = 'info', duration = 3000) {
 
     const toast = document.createElement('div');
     toast.className = `toast toast-${type}`;
+    const iconHtml = icons[type] || icons.info;
     toast.innerHTML = `
-        <span class="toast-icon">${icons[type] || icons.info}</span>
+        <span class="toast-icon">${iconHtml}</span>
         <div class="toast-body">
             <div class="toast-title">${escapeHtml(title)}</div>
             ${message ? `<div class="toast-message">${escapeHtml(message)}</div>` : ''}
@@ -36,7 +37,8 @@ function escapeHtml(str) {
         .replace(/&/g, '&amp;')
         .replace(/</g, '&lt;')
         .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;');
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
 }
 
 // ═══ Human-readable file size ═══

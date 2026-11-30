@@ -4,6 +4,7 @@ Provides template variables for flexible naming schemes.
 """
 
 import re
+import unicodedata
 from pathlib import Path
 from typing import Optional, Any
 
@@ -37,6 +38,33 @@ TEMPLATES = {
     "multi_performer":  "{site}/{performers}/{scene}",
     "dated_folders":    "{site}/{year}/{month}/{performer}.{scene}",
 }
+
+
+# A "/" inside a title or a name is text, not a folder: only a "/" written in the
+# template itself makes folders (A02). "24/7 Party" becomes "24-7 Party".
+_SEPARATOR_IN_VALUE = re.compile(r"[/\\]")
+_SEPARATOR_REPLACEMENT = "-"
+_ISO_DATE_LENGTH = len("YYYY-MM-DD")
+# Where a value sits while the template's own separators are tidied (A05).
+_VALUE_MARK = "\x00"
+_VALUE_MARK_PATTERN = re.compile(r"\x00(\d+)\x00")
+_SCENE_KEYS = frozenset({"scene", "title"})
+# Invisible formatting characters (Unicode "Cf") can hide or disguise part of a name:
+# a bidirectional control shows "Scene\u202egpj.exe" as "Sceneexe.jpg", a zero-width
+# space makes two names look alike (A06). The joiners emoji and some scripts need
+# stay, as do the tag characters that spell subdivision flags such as Scotland's.
+_KEPT_FORMAT_CHARACTERS = frozenset({"\u200c", "\u200d"})
+_EMOJI_TAG_CHARACTERS = range(0xE0020, 0xE0080)
+_FORMAT_CATEGORY = "Cf"
+
+
+def _shown(character: str) -> bool:
+    return (unicodedata.category(character) != _FORMAT_CATEGORY or character in _KEPT_FORMAT_CHARACTERS
+            or ord(character) in _EMOJI_TAG_CHARACTERS)
+
+
+def _as_name_text(value: Any) -> str:
+    return _SEPARATOR_IN_VALUE.sub(_SEPARATOR_REPLACEMENT, str(value))
 
 
 def _pad(value: Any, width: int = 2) -> str:
@@ -78,14 +106,15 @@ def apply_template(template: str, bindings: dict[str, Any]) -> str:
         Formatted string
     """
     # Pre-compute derived bindings
-    date = bindings.get("date", "")
+    # A provider date can carry a time ("2023-07-28T10:00:00"); names use the day (A03).
+    date = str(bindings.get("date") or "")[:_ISO_DATE_LENGTH]
     performers_list = bindings.get("performers", [])
     
     # Date components
     year = ""
     month = ""
     day = ""
-    if date and len(date) >= 10:
+    if len(date) == _ISO_DATE_LENGTH:
         parts = date.split("-")
         if len(parts) >= 3:
             year = parts[0]
@@ -125,6 +154,7 @@ def apply_template(template: str, bindings: dict[str, Any]) -> str:
         duration_str = ""
 
     derived = {
+        "date": date,
         "year": year,
         "month": month,
         "day": day,
@@ -136,44 +166,44 @@ def apply_template(template: str, bindings: dict[str, Any]) -> str:
     
     all_bindings = {**bindings, **derived}
     
-    def replacer(m: re.Match) -> str:
-        key = m.group(1)
-        val = all_bindings.get(key)
-        if val is None or val == "":
-            return ""
-        return str(val)
-
-    result = re.sub(r'\{(\w+)\}', replacer, template)
-
-    # §4.5 — If {scene}/{title} resolved to empty, substitute {id} (TPDB scene
-    # ID) if available, otherwise {clean_name} from the detector.  This ensures
-    # every output path has at least one unique, non-empty filename component.
+    # §4.5 — If {scene}/{title} is empty, the TPDB scene {id} stands in, otherwise
+    # {clean_name} from the detector, so every output path keeps a unique part.
+    scene_fallback = ""
     if not all_bindings.get("scene"):
-        _id_raw = all_bindings.get("id")
-        _id_str = str(_id_raw).strip() if _id_raw is not None else ""
-        fallback = _id_str or str(all_bindings.get("clean_name") or "").strip()
-        if fallback:
-            # Inline the fallback directly for {scene} and its alias {title},
-            # then re-run replacer for all remaining placeholders.
-            tpl_with_fallback = re.sub(r'\{scene\}|\{title\}', re.escape(fallback), template)
-            result = re.sub(r'\{(\w+)\}', replacer, tpl_with_fallback)
+        identifier = all_bindings.get("id")
+        identifier_text = str(identifier).strip() if identifier is not None else ""
+        scene_fallback = identifier_text or str(all_bindings.get("clean_name") or "").strip()
 
-    # Clean up artifacts from empty bindings
-    result = re.sub(r'  +', ' ', result)  # Multiple spaces
-    result = re.sub(r'\s*-\s*-\s*', ' - ', result)  # Double dashes
-    result = re.sub(r'/+', '/', result)  # Multiple slashes
-    result = re.sub(r'\s*\(\s*\)', '', result)  # Empty parens
-    result = re.sub(r'\s*\[\s*\]', '', result)  # Empty brackets
+    # The tidy-up below is for separators that EMPTY variables leave behind, so it
+    # runs over the template's own text only: each value waits as a numbered mark,
+    # and a title's own "..." or "--" comes through untouched (A05).
+    values: list[str] = []
+
+    def mark(match: re.Match) -> str:
+        key = match.group(1)
+        value = all_bindings.get(key)
+        if key in _SCENE_KEYS and not value:
+            value = scene_fallback
+        if value is None or value == "":
+            return ""
+        values.append(_as_name_text(value).replace(_VALUE_MARK, ""))
+        return f"{_VALUE_MARK}{len(values) - 1}{_VALUE_MARK}"
+
+    structure = re.sub(r'\{(\w+)\}', mark, template)
+    structure = re.sub(r'  +', ' ', structure)  # Multiple spaces
+    structure = re.sub(r'\s*-\s*-\s*', ' - ', structure)  # Double dashes
+    structure = re.sub(r'/+', '/', structure)  # Multiple slashes
+    structure = re.sub(r'\s*\(\s*\)', '', structure)  # Empty parens
+    structure = re.sub(r'\s*\[\s*\]', '', structure)  # Empty brackets
     # Dot runs from empty dot-separated bindings ("{site}.{code}.{scene}" with
-    # no code → "Site..Scene"). Collapsing also means a component can never be
-    # the ".." traversal name. Component-edge dots ("/." , "./") drop too, so
-    # an empty leading binding can't produce a hidden dotfile.
-    result = re.sub(r'\.\.+', '.', result)
-    result = re.sub(r'/\.+', '/', result)   # leading dots in a component
-    result = re.sub(r'\.+/', '/', result)   # trailing dots in a component
-    result = result.strip(' -/.')
-    
-    return result
+    # no code → "Site..Scene"). Component-edge dots ("/." , "./") drop too, so an
+    # empty leading binding can't produce a hidden dotfile. A value can't make a
+    # ".." folder: it holds no "/" and build_new_path trims every part's dots.
+    structure = re.sub(r'\.\.+', '.', structure)
+    structure = re.sub(r'/\.+', '/', structure)   # leading dots in a component
+    structure = re.sub(r'\.+/', '/', structure)   # trailing dots in a component
+    result = _VALUE_MARK_PATTERN.sub(lambda placed: values[int(placed.group(1))], structure)
+    return result.strip(' -/.')
 
 
 # ext4/btrfs/xfs and the usual NAS protocols cap each path COMPONENT at 255
@@ -215,6 +245,9 @@ def sanitize_filename(name: str) -> str:
     
     # Replace control characters
     name = re.sub(r'[\x00-\x1f]', '', name)
+
+    # Invisible formatting characters that could disguise the name (A06)
+    name = "".join(filter(_shown, name))
     
     # Collapse whitespace
     name = re.sub(r'\s+', ' ', name)

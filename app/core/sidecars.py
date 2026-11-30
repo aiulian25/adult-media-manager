@@ -19,6 +19,8 @@ from app.core.file_commit import copy_attributes, flush_to_disk
 ACTION_SIDECAR_CREATED = "sidecar_created"
 ACTION_SIDECAR_REPLACED = "sidecar_replaced"
 SIDECAR_ACTIONS = frozenset({ACTION_SIDECAR_CREATED, ACTION_SIDECAR_REPLACED})
+# The folder in the data directory where a replaced sidecar's undo copy is kept.
+SIDECAR_BACKUP_FOLDER = "sidecar-backups"
 POSTER_SUFFIX = "-poster.jpg"
 _TEMPORARY_PREFIX = ".amm_"
 
@@ -53,6 +55,18 @@ def _lstat_or_none(path: Path) -> Optional[os.stat_result]:
 def _already_holds(path: Path, status: os.stat_result, data: bytes) -> bool:
     return (stat.S_ISREG(status.st_mode) and status.st_nlink == 1
             and status.st_size == len(data) and path.read_bytes() == data)
+
+
+def is_sidecar_backup(path: Path, backup_directory: Path) -> bool:
+    """Whether ``path`` is an undo copy this app keeps: directly inside its backup folder.
+
+    A restore can bring in history rows from an edited archive, so a row's word
+    for where its copy lives is not enough (A18).
+    """
+    try:
+        return path.resolve().parent == backup_directory.resolve()
+    except (OSError, RuntimeError):
+        return False
 
 
 def copy_replacing(source: Path, destination: Path) -> None:

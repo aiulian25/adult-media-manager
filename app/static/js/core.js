@@ -17,6 +17,7 @@ if (window.electronAPI?.isElectron) document.documentElement.classList.add('is-n
 const _API_PREFIX = '/api/';
 const _SESSION_ROUTE = '/api/session';
 const _HTTP_UNAUTHORIZED = 401;
+const _HTTP_TOO_MANY_REQUESTS = 429;
 const _serverFetch = window.fetch.bind(window);
 let _pendingAccessPrompt = null;
 
@@ -63,7 +64,7 @@ function _askForAccessToken() {
                     resolve();
                     return;
                 }
-                error.textContent = t('auth.wrong');
+                error.textContent = t(response.status === _HTTP_TOO_MANY_REQUESTS ? 'auth.wait' : 'auth.wrong');
             } catch (failure) {
                 error.textContent = failure.message;
             }
@@ -221,6 +222,33 @@ let selectedMatchIndices   = new Set();   // indices into matchedResults
 
 // Elements
 const scanPath = document.getElementById('scan-path');
+
+// Several picked paths are joined by commas, and each is absolute, so only a comma
+// before a "/" separates two: "Ann, Bea - Studio" stays one folder (A08).
+const SCAN_PATH_SEPARATOR = /,\s*(?=\/)/;
+
+/** The first path in the scan field. */
+function firstScanPath(value) {
+    return (value || '').split(SCAN_PATH_SEPARATOR)[0].trim();
+}
+
+const SCAN_PATH_JOINER = ',';
+// The paths last picked together: sent as a list while the scan field still shows
+// exactly them, so a comma inside a name can never split one (A08).
+let pickedScanPaths = [];
+
+/** Show picked paths in the scan field, and keep several of them as a list to send. */
+function setScanPaths(paths) {
+    pickedScanPaths = paths.length > 1 ? [...paths] : [];
+    scanPath.value = paths.join(SCAN_PATH_JOINER);
+}
+
+/** What a scan sends: the picked list while the field shows it, else the field as typed. */
+function scanTargets() {
+    const shown = scanPath.value.trim();
+    if (pickedScanPaths.length && shown === pickedScanPaths.join(SCAN_PATH_JOINER)) return { paths: pickedScanPaths };
+    return { path: shown };
+}
 const btnScan = document.getElementById('btn-scan');
 const btnStopScan = document.getElementById('btn-stop-scan');
 const btnMatch = document.getElementById('btn-match');
@@ -510,15 +538,15 @@ const progressFill = document.getElementById('progress-fill');
 document.getElementById('btn-home').addEventListener('click', resetToHome);
 
 /**
- * Build a centered empty/zero-result state. `icon` is trusted markup (an emoji
+ * Build a centered empty/zero-result state. `iconHtml` is trusted markup (an emoji
  * we control); `title`/`subtitle` are treated as untrusted text and escaped,
  * so interpolated values like a filesystem path or a server error message can
  * never inject HTML.
  */
-function _emptyStateHtml(icon, title, subtitle) {
+function _emptyStateHtml(iconHtml, title, subtitle) {
     return `
         <div class="empty-state">
-            <div class="empty-icon">${icon}</div>
+            <div class="empty-icon">${iconHtml}</div>
             <div class="empty-title">${escapeHtml(title)}</div>
             <div class="empty-subtitle">${escapeHtml(subtitle)}</div>
         </div>`;
@@ -620,7 +648,7 @@ function resetToHome() {
     selectedMatchIndices   = new Set();
 
     // Clear scan path input
-    scanPath.value = '';
+    setScanPaths([]);
 
     // Reset button states
     btnMatch.disabled  = true;
@@ -838,6 +866,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     // show a dismissible notification so the user knows work was in progress.
     _showResumeBanner();
     _reportInterruptedOperations();
+    _reportUnreadableStateFiles();
 });
 
 async function _reportInterruptedOperations() {
@@ -863,6 +892,17 @@ async function _reportInterruptedOperations() {
     showToast(t('operations.interrupted_title'), named ? `${summary} ${named}` : summary,
               'error', INTERRUPTED_TOAST_MS);
     await fetch('/api/operations/interrupted/acknowledge', { method: 'POST' }).catch(() => null);
+}
+
+/** Say once that a saved store could not be read, and where its content was kept (A11). */
+async function _reportUnreadableStateFiles() {
+    const res = await fetch('/api/state/unreadable').catch(() => null);
+    if (!res || !res.ok) return;
+    const { copies, folder } = await res.json();
+    if (!copies.length) return;
+    showToast(t('state.unreadable_title'), t('state.unreadable_body', { files: copies.join(', '), folder }),
+              'error', INTERRUPTED_TOAST_MS);
+    await fetch('/api/state/unreadable/acknowledge', { method: 'POST' }).catch(() => null);
 }
 
 // Toasts stack above the banner by this much (see .toast-container in style.css).
@@ -1237,14 +1277,14 @@ function renderUpdateCard() {
     if (!upd || !upd.latest) {
         const checksDisabled = v.update_check === false;
         const note = checksDisabled ? t('update.checks_disabled') : t('update.checks_daily');
-        const checkBtn = checksDisabled ? '' : `
+        const checkButtonHtml = checksDisabled ? '' : `
                 <button class="glass-btn up-check-btn" id="btn-upd-check"${_updCheckBusy ? ' disabled' : ''}>${
                     escapeHtml(_updCheckBusy ? t('update.check_checking') : t('update.check_btn'))}</button>`;
         slot.innerHTML = `
             <div class="update-card update-row">
                 <span class="update-chip ok">✓ ${escapeHtml(t('update.up_to_date'))}</span>
                 <span style="font-weight:650">AMM v${escapeHtml(v.version)}</span>
-                <span class="up-tiny" style="flex:1">${escapeHtml(note)}</span>${checkBtn}
+                <span class="up-tiny" style="flex:1">${escapeHtml(note)}</span>${checkButtonHtml}
                 <a class="up-tiny" href="${escapeHtml(relUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(t('update.releases_link'))}</a>
             </div>${_toolsMissingHtml()}`;
         document.getElementById('btn-upd-check')?.addEventListener('click', updManualCheck);
@@ -1252,14 +1292,14 @@ function renderUpdateCard() {
     }
 
     const latest = escapeHtml(upd.latest);
-    const whatsNew = `<a href="${escapeHtml(relUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(t('update.whats_new'))}</a>`;
+    const whatsNewHtml = `<a href="${escapeHtml(relUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(t('update.whats_new'))}</a>`;
 
     // Docker / plain browser: same card, pull command instead of buttons.
     if (!updCanAutoDl()) {
         slot.innerHTML = `
             <div class="update-card highlight">
                 <h4><span class="update-chip new">${escapeHtml(t('update.chip_new'))}</span> ${escapeHtml(t('update.available_title', { version: 'v' + upd.latest }))}</h4>
-                <div class="up-muted">${escapeHtml(t('update.youre_on', { version: v.version }))} · ${whatsNew}</div>
+                <div class="up-muted">${escapeHtml(t('update.youre_on', { version: v.version }))} · ${whatsNewHtml}</div>
                 ${_updIsElectron() ? '' : `<div class="up-tiny" style="margin-top:6px">${escapeHtml(t('update.docker_hint'))} <code>docker compose pull &amp;&amp; docker compose up -d</code></div>`}
             </div>${_toolsMissingHtml()}`;
         return;
@@ -1345,7 +1385,7 @@ function renderUpdateCard() {
                 <div class="update-row">
                     <div style="flex:1;min-width:0">
                         <h4><span class="update-chip new">${escapeHtml(t('update.chip_new'))}</span> ${escapeHtml(t('update.available_title', { version: 'v' + upd.latest }))}</h4>
-                        <div class="up-muted">${escapeHtml(t('update.youre_on', { version: v.version }))} · ${whatsNew} · ${escapeHtml(t('update.verified_from_github'))}</div>
+                        <div class="up-muted">${escapeHtml(t('update.youre_on', { version: v.version }))} · ${whatsNewHtml} · ${escapeHtml(t('update.verified_from_github'))}</div>
                     </div>
                     <button class="btn btn-primary" id="btn-upd-download" style="flex-shrink:0">${escapeHtml(t('update.download_btn'))}</button>
                 </div>
@@ -1449,12 +1489,12 @@ function showRestartModal(info) {
         document.body.appendChild(overlay);
     }
     const spawnMode = info && info.mode === 'spawn';
-    const latest = escapeHtml((info && info.latest) || '');
+    const latestHtml = escapeHtml((info && info.latest) || '');
     overlay.innerHTML = `
         <div class="modal-content glass-panel restart-box">
             <div class="restart-head">
                 <div class="restart-title">${escapeHtml(spawnMode ? t('update.restart_ready_title') : t('update.restart_installed_title'))}</div>
-                <div class="restart-sub">AMM v${latest}</div>
+                <div class="restart-sub">AMM v${latestHtml}</div>
             </div>
             <div class="restart-body">${escapeHtml(spawnMode
                 ? t('update.restart_body_spawn', { version: (info && info.latest) || '' })
@@ -1760,8 +1800,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 .map(f => window.electronAPI.getPathForFile(f))
                 .filter(p => p && p.length > 0);
             if (paths.length > 0) {
-                const resolved = _resolveDropPaths(paths);
-                _loadPath(resolved.path, resolved.isMulti);
+                _loadPath(paths);
                 return;
             }
         }
@@ -1782,7 +1821,7 @@ document.addEventListener('DOMContentLoaded', () => {
         // Fallback: plain File objects (Safari, edge cases).
         if (files.length === 0) return;
         const paths = files.map(f => f.name);
-        _loadPath(paths[0], paths.length > 1);
+        _loadPath(paths.slice(0, 1));
     }
 
     // Walk FileSystemEntry objects (files + recursive directory trees) and
@@ -1804,34 +1843,19 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         if (paths.length === 0) return;
-
-        // If everything under one common prefix → scan the common parent.
-        // Otherwise → comma-separated multi-path scan (existing API behaviour).
-        const resolved = _resolveDropPaths(paths);
-        _loadPath(resolved.path, resolved.isMulti);
+        _loadPath(paths);
     }
 
-    // Decide what to scan from a set of dropped paths: scan EXACTLY what was
-    // dropped — a single item as-is, or multiple items as a comma-separated list.
-    //
-    // We deliberately do NOT collapse multiple files to their common parent
-    // directory. Dragging 7 files out of a 100-file folder must scan those 7
-    // files, not the whole folder (the previous "they share a parent → scan the
-    // parent" heuristic conflated "several files" with "a folder" and rescanned
-    // everything). A dropped folder still arrives as a single directory path and
-    // is scanned recursively; the backend's scan accepts a comma list that mixes
-    // files and directories, so mixed drops work too.
-    function _resolveDropPaths(paths) {
-        const unique = [...new Set(paths.filter(Boolean))];
-        if (unique.length <= 1) {
-            return { path: unique[0] || '', isMulti: false };
-        }
-        return { path: unique.join(','), isMulti: true };
-    }
-
-    // Populate the scan-path input and optionally trigger a scan.
-    function _loadPath(path, isMulti) {
-        const cleanPath = path.replace(/^\/+/, '/').trim();
+    // Scan EXACTLY what was dropped, sent as a list. We deliberately do NOT
+    // collapse multiple files to their common parent directory. Dragging 7 files
+    // out of a 100-file folder must scan those 7 files, not the whole folder (the
+    // previous "they share a parent → scan the parent" heuristic conflated
+    // "several files" with "a folder" and rescanned everything). A dropped folder
+    // is scanned recursively, and the backend accepts a list that mixes files and
+    // directories, so mixed drops work too.
+    function _loadPath(paths) {
+        const cleanPaths = [...new Set(paths.filter(Boolean))].map(path => path.replace(/^\/+/, '/').trim());
+        const cleanPath = cleanPaths.join(SCAN_PATH_JOINER);
 
         // In Electron (DEB/AppImage), getPathForFile() returns the real on-disk path,
         // so any absolute path is valid — trust it and let the server validate.
@@ -1839,11 +1863,11 @@ document.addEventListener('DOMContentLoaded', () => {
         // "/VideoFile.mp4" that don't map to server locations — use the known-prefix
         // regex to detect these and ask the user to correct the path instead.
         const isElectron = typeof window !== 'undefined' && window.electronAPI?.isElectron;
-        const looksLikeServerPath = isElectron
-            ? cleanPath.startsWith('/')
-            : /^\/(mnt|media|data|downloads|organized|home|root|srv|nas|storage|run)\b/.test(cleanPath);
+        const looksLikeServerPath = cleanPaths.every(path => isElectron
+            ? path.startsWith('/')
+            : /^\/(mnt|media|data|downloads|organized|home|root|srv|nas|storage|run)\b/.test(path));
 
-        scanPath.value = cleanPath;
+        setScanPaths(cleanPaths);
 
         if (!looksLikeServerPath) {
             showToast(
@@ -1894,9 +1918,8 @@ async function nativePick(mode) {
         return;
     }
     if (!Array.isArray(paths) || paths.length === 0) return;   // cancelled / empty
-    // A comma-joined list is the scan contract: a single folder has no comma and
-    // takes the directory branch; multiple folders/files are expanded server-side.
-    scanPath.value = paths.join(',');
+    // Several folders or files are sent as a list and expanded server-side.
+    setScanPaths(paths);
     scanFolder();
 }
 
