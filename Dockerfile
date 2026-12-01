@@ -17,12 +17,12 @@ RUN apt-get update && \
     apt-get install -y --no-install-recommends ca-certificates curl xz-utils && \
     rm -rf /var/lib/apt/lists/*
 # The SAME pins as prepare-build.sh — keep them in step (tools/ffmpeg-pin-check.py).
-ARG FFMPEG_RELEASE=autobuild-2026-10-31-12-59
-ARG FFMPEG_BUILD=ffmpeg-n8.1.3-27-g8dca1586f4
+ARG FFMPEG_RELEASE=autobuild-2026-11-30-12-45
+ARG FFMPEG_BUILD=ffmpeg-n8.1.3-1018-g945159fc5b
 ARG FFMPEG_BRANCH=8.1
 RUN set -eu; \
     case "$TARGETARCH" in \
-      amd64) NAME=linux64;    SHA=41e9c565594c390622cf968d82fa4135d9e9a11d06c1515644288cbc844e3380 ;; \
+      amd64) NAME=linux64;    SHA=3bd3f0fbc19de29dc1ab395ca8539cd4f202d6a95be6a7ff7a8e2ddb966f92da ;; \
       *) echo "unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
     esac; \
     asset="${FFMPEG_BUILD}-${NAME}-gpl-${FFMPEG_BRANCH}"; \
