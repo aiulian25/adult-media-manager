@@ -78,6 +78,16 @@ Clean, flat interface with a live naming-template preview and three built-in the
 
 ---
 
+## What's New in v1.15.0
+
+- **No more arm64 builds.** From this release on, Adult Media Manager ships for x86_64 (amd64) only: the Docker image, and the AppImage, `.deb` and `.rpm`. On arm64, such as a Raspberry Pi or an ARM NAS, stay on v1.14.1 by pulling `aiulian25/adult-media-manager:1.14.1`; `latest` no longer runs there.
+- **The data folder is closed to other users.** At startup the app sets its data folder to 0750, so other accounts on the machine can't read your rename history (your file names), saved reviews or frames from your videos. You and your `PGID` group keep access. If another account must read your media, keep the media outside the data folder.
+- **Sign-ins are private.** `sessions.json`, new in v1.14.1, could be read by other local users, which would let them test guesses at a weak `AMM_API_TOKEN`. Only its owner can read it now, and the copy v1.14.1 wrote is fixed at startup.
+- **NFO, poster and duplicate changes can't be redirected.** Like renames and undos in v1.14.1, writing sidecars and resolving duplicates now act through the folders they checked, so a folder swapped for a link at the wrong moment can't make them write or delete outside your media folders.
+- **FFmpeg updated** to the November 30 build of 8.1, heading for 8.1.4, with about 50 robustness fixes in the code that reads media files.
+
+---
+
 ## What's New in v1.14.1
 
 This release fixes everything an independent security audit of v1.14.0 found.
@@ -93,19 +103,6 @@ This release fixes everything an independent security audit of v1.14.0 found.
 - **"High" means high.** A match that rests on little evidence, such as the title and duration alone, now shows Medium. Impossible dates in file names are ignored, two-digit years land in the right century, and a provider without a studio no longer counts against a match.
 - **The go-to-top button can be clicked again.** The Resume banner and toasts used to cover it; they now stack above it.
 - **Also:** NFOs stay valid when a provider's text holds stray control characters; settings and backups, which hold your API keys, are readable by their owner only; the desktop window opens only the app's own pages; FFmpeg only opens local files; and a folder swapped for a link in the middle of a rename or undo can't redirect it.
-
----
-
-## What's New in v1.14.0
-
-- **Posters download again.** Since v1.13.0, every poster from StashDB failed in Docker with "the server could not be reached": the app tried only the site's IPv6 address, which Docker's default network can't reach. It now tries each address in turn. Files organized since then have no poster; **Poster only** below fills them in.
-- **Write just the poster, or just the NFO.** The Metadata picker has **NFO only (no poster)** and **Poster only** next to **Sidecars only (.nfo + poster)**, the old "Sidecar only". None of them touch the video. To add posters to files you already organized, keep the same template, choose **Move** and **Poster only**, and Rename: the files stay where they are.
-- **A poster that can't be downloaded says so** on the file's row, instead of the file quietly ending up without one.
-- **Sharp posters from a frame.** A frame picked in the manual editor used to become a 320-pixel-wide poster. It's now the video's full resolution, cut from the middle to the tall 2:3 shape Jellyfin and Plex show, and the picker marks that area on each frame. Posters saved earlier keep their old size until you save the frame again.
-- **Saved files aren't called unmatched any more.** After a manual save, the Unmatched panel could list the file you had just matched as "action required". It now lists only files with no match, and a separate line counts matched files a rename left out.
-- **A saved file isn't renamed twice by accident.** After a manual save the list ticked that file again, so the next Rename rewrote its metadata a second time (a full rewrite in Remux mode). Files saved in the editor now start unticked.
-- **"Will be skipped" was wrong.** A file whose name doesn't change still gets its metadata; only the move is skipped. The card now says "Name unchanged — metadata still written".
-- **The Resume banner goes away.** After resuming an interrupted batch of 20 files or fewer, the banner came back as if nothing had run.
 
 See the [releases page](https://github.com/aiulian25/adult-media-manager/releases) for full notes on every version.
 
@@ -191,10 +188,10 @@ No Docker required. Ships a self-contained Python 3.12 runtime — no system Pyt
 
 ### AppImage (recommended — no root required)
 
-1. Download `Adult.Media.Manager-1.14.1.AppImage`
+1. Download `Adult.Media.Manager-1.15.0.AppImage`
 2. Make it executable:
    ```bash
-   chmod +x Adult.Media.Manager-1.14.1.AppImage
+   chmod +x Adult.Media.Manager-1.15.0.AppImage
    ```
 3. Double-click it (or run it from the terminal)
 
@@ -210,7 +207,7 @@ From that point, launch it from your application menu. The original downloaded f
 ### .deb Package (Debian / Ubuntu / Mint)
 
 ```bash
-sudo apt install ./adult-media-manager_1.14.1_amd64.deb
+sudo apt install ./adult-media-manager_1.15.0_amd64.deb
 ```
 
 Launch **Adult Media Manager** from your application menu, or:
@@ -224,7 +221,7 @@ Launch **Adult Media Manager** from your application menu, or:
 Requires [RPM Fusion](https://rpmfusion.org/) enabled for the `ffmpeg` / `mkvtoolnix` media tools (used as fallback — the package also ships its own bundled copies):
 
 ```bash
-sudo dnf install ./adult-media-manager-1.14.1.x86_64.rpm
+sudo dnf install ./adult-media-manager-1.15.0.x86_64.rpm
 ```
 
 Remove with `sudo dnf remove adult-media-manager`.
