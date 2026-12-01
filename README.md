@@ -412,7 +412,7 @@ Every variable below is passed into the container by `docker-compose.yml` when y
 | `PUID` | `1000` | User ID the app runs as, and the owner of `/data`. Must be a whole number above 0, or the container stops at startup |
 | `PGID` | `1000` | Group ID the app runs as. Same rule as `PUID` |
 | `AMM_FIX_MEDIA_OWNERSHIP` | `0` | Set `1` to give each mounted media folder itself, never the files inside it, to `PUID:PGID` at startup. Otherwise media ownership is left alone and the log warns about any folder the app can't write to |
-| `DATA_DIR` | `/data` | Persistent data directory (history, settings, catalog, cache, embed staging) |
+| `DATA_DIR` | `/data` | Persistent data directory (history, settings, catalog, cache, embed staging). At startup the app closes it to other users (mode 0750): the owner and the `PGID` group keep access. Keep media outside it if another account must read them |
 | `AMM_SCAN_PROBE_DURATION` | `1` | Probe each video's duration at scan time (`ffprobe`) to sharpen match scoring. Set `0` to skip on very large libraries / slow mounts |
 | `AMM_SCAN_WORKERS` | `8` | How many files a scan processes in parallel (clamped 1–16). Scanning is dominated by per-file `ffprobe`/hashing, so this is the main scan-speed knob — measured on 200 files: `1` → 8.1 s, `2` → 4.2 s, `8` → 1.9 s. Lower it to `2`–`4` on a NAS that slows down under parallel access. A rescan reuses durations the catalog already holds, so unchanged files cost no probe at all |
 | `AMM_SCAN_PHASH` | `0` | Compute a perceptual hash (pHash) per scanned video so the Duplicates view can group **re-encodes** of the same scene (not just byte-identical copies). Decodes one frame per file with `ffmpeg` — slower scans, so it is opt-in (`1` to enable) |

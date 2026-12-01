@@ -29,6 +29,7 @@ ROWS = 20
 DOCKER_DEFAULT_UMASK = 0o002
 OWNER_ONLY = 0o600
 WORLD_READABLE = 0o664
+OPEN_FOLDER, CLOSED_FOLDER, PRIVATE_FOLDER = 0o775, 0o750, 0o700
 
 
 class Folder(unittest.TestCase):
@@ -196,6 +197,11 @@ class PrivateFilesTest(Folder):
             main._save_settings({"tpdb_api_key": "dummy"})
         self.assertEqual(self.mode(settings), OWNER_ONLY)
 
+    def test_saved_sessions_are_owner_only(self):
+        """Each session keeps a fingerprint of the token, so others mustn't read them."""
+        main._api_guard.issue_session()
+        self.assertEqual(self.mode(main._SESSIONS_FILE), OWNER_ONLY)
+
     def test_a_written_archive_is_owner_only(self):
         member = self.root / "settings.json"
         member.write_text("{}")
@@ -204,16 +210,27 @@ class PrivateFilesTest(Folder):
         self.assertEqual(self.mode(archive), OWNER_ONLY)
 
     def test_files_from_older_versions_are_made_private_at_startup(self):
-        settings, archives = self.root / "settings.json", self.root / "backups"
+        settings, sessions, archives = self.root / "settings.json", self.root / "sessions.json", self.root / "backups"
         archives.mkdir()
         old_backup = archives / "backup-old.zip"
-        for path in (settings, old_backup):
+        for path in (settings, sessions, old_backup):
             path.write_text("{}")
             path.chmod(WORLD_READABLE)
-        with mock.patch.object(main, "_SETTINGS_FILE", settings), \
+        with mock.patch.object(main, "_SETTINGS_FILE", settings), mock.patch.object(main, "_SESSIONS_FILE", sessions), \
                 mock.patch.object(main, "_STATE_BACKUP_DIR", archives):
             asyncio.run(main._make_secret_files_private())
-        self.assertEqual([self.mode(settings), self.mode(old_backup)], [OWNER_ONLY, OWNER_ONLY])
+        self.assertEqual([self.mode(path) for path in (settings, sessions, old_backup)], [OWNER_ONLY] * 3)
+
+    def test_the_data_folder_is_closed_to_other_users_at_startup(self):
+        """It holds the rename history and frames from the videos; a stricter mode stays."""
+        for before, after in ((OPEN_FOLDER, CLOSED_FOLDER), (PRIVATE_FOLDER, PRIVATE_FOLDER)):
+            with self.subTest(mode=oct(before)):
+                folder = self.root / f"data-{before:o}"
+                folder.mkdir()
+                folder.chmod(before)
+                with mock.patch.object(main, "DATA_DIR", folder):
+                    asyncio.run(main._make_secret_files_private())
+                self.assertEqual(self.mode(folder), after)
 
     def test_backups_made_and_uploaded_through_the_api_are_owner_only(self):
         client = SettledClient(main.app)

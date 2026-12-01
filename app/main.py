@@ -1120,10 +1120,26 @@ def _make_private(path: Path) -> None:
         print(f"WARNING: could not make {path.name} private to its owner: {error}")
 
 
+# Other users can't open the data folder: it holds the rename history (file names) and
+# frames from the videos. The owner and the group (PGID in Docker) keep their access.
+_DATA_FOLDER_CLOSED_BITS = stat.S_IWGRP | stat.S_IRWXO
+
+
+def _close_data_folder() -> None:
+    try:
+        mode = stat.S_IMODE(DATA_DIR.stat().st_mode)
+        if mode & _DATA_FOLDER_CLOSED_BITS:
+            DATA_DIR.chmod(mode & ~_DATA_FOLDER_CLOSED_BITS)
+    except OSError as error:
+        print(f"WARNING: could not close the data folder to other users: {error}")
+
+
 @app.on_event("startup")
 async def _make_secret_files_private():
-    """Settings and backups written before A10 kept the umask's mode, often world-readable."""
-    for path in (_SETTINGS_FILE, *_STATE_BACKUP_DIR.glob(f"*{_BACKUP_ARCHIVE_SUFFIX}")):
+    """Settings, sessions and backups written by older versions kept the umask's mode,
+    often world-readable, and so did the data folder itself."""
+    _close_data_folder()
+    for path in (_SETTINGS_FILE, _SESSIONS_FILE, *_STATE_BACKUP_DIR.glob(f"*{_BACKUP_ARCHIVE_SUFFIX}")):
         _make_private(path)
 
 
@@ -5681,9 +5697,10 @@ class _JsonStore:
     Identical behaviour on every build target — pure stdlib, no platform code.
     """
 
-    def __init__(self, path: Path, default_factory):
+    def __init__(self, path: Path, default_factory, private: bool = False):
         self._path = path
         self._default_factory = default_factory   # callable -> fresh default
+        self._private = private                    # owner-only file (A10)
         self._lock = threading.RLock()
         self._cache = None                         # lazy-loaded
         # Set by mutate(defer=True): the in-memory value has moved ahead of the
@@ -5777,17 +5794,28 @@ class _JsonStore:
             return
         self._path.parent.mkdir(parents=True, exist_ok=True)
         tmp = Path(str(self._path) + ".tmp")
-        tmp.write_text(json.dumps(self._cache, ensure_ascii=False), encoding="utf-8")
+        self._write_temporary(tmp, json.dumps(self._cache, ensure_ascii=False))
         flush_to_disk(tmp)
         os.replace(tmp, self._path)
         # Whatever was pending is now on disk — an ordinary (non-deferred) write
         # by any other caller therefore doubles as a flush.
         self._dirty = False
 
+    def _write_temporary(self, tmp: Path, text: str) -> None:
+        if not self._private:
+            tmp.write_text(text, encoding="utf-8")
+            return
+        tmp.unlink(missing_ok=True)
+        with create_private_file(tmp) as stream:
+            stream.write(text.encode("utf-8"))
+
 
 # Browser sessions (A16): kept in the data folder so they outlive a restart. The
-# store holds hashes of the session ids, never the ids themselves.
-_api_guard.sessions = _JsonStore(DATA_DIR / "sessions.json", dict)
+# store holds hashes of the session ids, never the ids themselves. Each session
+# also keeps a fingerprint of the token, which would let anyone who can read the
+# file test guesses at a weak token, so it is owner-only.
+_SESSIONS_FILE = DATA_DIR / "sessions.json"
+_api_guard.sessions = _JsonStore(_SESSIONS_FILE, dict, private=True)
 
 # Copies of state files the app could not read, that the page has already reported (A11).
 _unreadable_seen_store = _JsonStore(DATA_DIR / "unreadable_seen.json", list)
