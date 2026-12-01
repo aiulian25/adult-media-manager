@@ -69,7 +69,7 @@ from app.core.dedupe import (
     CODE_ALREADY_LINKED, CODE_CHANGED, CODE_CHANGED_DURING_VERIFY, CODE_ERROR,
     CODE_HASH_FAILED, CODE_HASH_MISMATCH, CODE_NOT_FOUND, CODE_NOT_REGULAR_FILE,
     CODE_NOT_SAME_FILESYSTEM, CODE_OK, FileChangedError, FileIdentity, FileSnapshot,
-    NotRegularFileError, identity_matches, replace_with_hardlink,
+    NotRegularFileError, identity_matches, settle_duplicate,
     sha256_of_unchanged_file, snapshot_regular_file,
 )
 from app.core.file_commit import (
@@ -2508,23 +2508,17 @@ async def _resolve_duplicates_claimed(req: ResolveDuplicatesRequest, operation_i
         snapshot = verified[p]
         shares_keep_data = snapshot.identity.data_key == keep.identity.data_key
         try:
-            unchanged = (identity_matches(keep_path, keep.identity)
-                         and identity_matches(p, snapshot.identity))
-            if req.mode == "hardlink" and unchanged and shares_keep_data:
+            refusal = settle_duplicate(keep_path, p, keep.identity, snapshot.identity,
+                                       as_hardlink=req.mode == "hardlink", is_allowed=_is_allowed_path)
+            if refusal == CODE_ALREADY_LINKED:
                 results.append({"path": str(p), "ok": True, "code": CODE_ALREADY_LINKED})
                 continue
-            if req.mode == "hardlink" and unchanged:
-                unchanged = replace_with_hardlink(
-                    keep_path, p, keep.identity, snapshot.identity)
-            if not unchanged:
+            if refusal == CODE_CHANGED:
                 results.append({"path": str(p), "ok": False, "code": CODE_CHANGED})
                 history_batch.append((p, keep_path, f"dedupe_{req.mode}", False,
                                       "File changed after verification; left untouched"))
                 continue
             if req.mode == "delete":
-                # ponytail: POSIX has no unlink-if-inode, so a swap in the instant
-                # after the check above still loses. R09 quarantine closes this.
-                p.unlink()
                 try:
                     catalog.forget(str(p))
                 except Exception as e:
@@ -4000,7 +3994,8 @@ def _write_sidecar(path: Path, data: bytes) -> None:
     symlink made by a Symlink rename is replaced the same way; any other symlink
     raises ForeignSidecarLink, because it points somewhere this app knows nothing about.
     """
-    receipt = write_sidecar_file(path, data, history.link_is_ours(path), _SIDECAR_BACKUP_DIR)
+    receipt = write_sidecar_file(path, data, history.link_is_ours(path), _SIDECAR_BACKUP_DIR,
+                                 is_allowed=_is_allowed_path)
     if receipt is not None:
         history.add_sidecar_receipt(receipt)
 

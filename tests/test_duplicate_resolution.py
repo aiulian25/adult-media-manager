@@ -58,6 +58,13 @@ class ResolveDuplicatesTest(unittest.TestCase):
     def assert_only_temporary_link_is_absent(self):
         self.assertEqual(list(self.root.glob("*.amm_ln")), [])
 
+    def test_the_change_goes_through_pinned_folders(self):
+        """S2: the route hands its path policy to settle_duplicate, which pins both folders."""
+        with mock.patch.object(main, "settle_duplicate", wraps=main.settle_duplicate) as settle:
+            self.assertEqual(self.resolve("delete", self.copy).status_code, 200)
+        self.assertIs(settle.call_args.kwargs["is_allowed"], main._is_allowed_path)
+        self.assertFalse(self.copy.exists())
+
     def test_same_samples_different_middle_is_never_touched(self):
         different = self.write("different.mp4", SAME_SAMPLES_DIFFERENT_MIDDLE)
         self.assertEqual(compute_oshash(self.keep), compute_oshash(different))

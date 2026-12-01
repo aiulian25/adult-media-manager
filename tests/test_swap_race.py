@@ -1,10 +1,11 @@
-"""A folder or file swapped for a symlink after the path check can't redirect a rename or an undo (S2).
+"""A folder or file swapped for a symlink after the path check can't redirect a change (S2).
 
     python -m unittest tests.test_swap_race
 
 Whoever can write to the media folder can replace a folder, or the file itself, with a
-symlink between the app's check and its system call. Renames and undos now act through
-the folders and source file they opened and checked, so a later swap reaches nothing.
+symlink between the app's check and its system call. Renames, undos, sidecar writes and
+duplicate resolution act through the folders and source file they opened and checked,
+so a later swap reaches nothing.
 """
 
 import errno
@@ -16,15 +17,20 @@ from functools import partial
 from pathlib import Path
 from unittest import mock
 
+from app.core import dedupe
 from app.core import history as history_module
-from app.core import renamer
+from app.core import renamer, sidecars
+from app.core.dedupe import FileIdentity, settle_duplicate
+from app.core.file_commit import PathRefused
 from app.core.history import CODE_FORBIDDEN, RenameHistory
 from app.core.operations import file_identity
 from app.core.path_policy import FORBIDDEN_MESSAGE, is_path_allowed
 from app.core.renamer import RenameAction, execute_rename
+from app.core.sidecars import write_sidecar_file
 
 VIDEO = b"video bytes"
 SECRET = b"a file outside the library"
+NFO = b"<movie/>"
 
 
 def swap_for_link(path: Path, target: Path) -> Path:
@@ -56,15 +62,16 @@ class Library(unittest.TestCase):
         root = Path(directory.name).resolve()
         self.media, self.outside = root / "media", root / "outside"
         self.first, self.second = self.media / "first", self.media / "second"
-        for folder in (self.first, self.second, self.outside, root / "data"):
+        self.data = root / "data"
+        for folder in (self.first, self.second, self.outside, self.data):
             folder.mkdir(parents=True)
         self.source = self.first / "clip.mp4"
         self.source.write_bytes(VIDEO)
         self.secret = root / "secret.txt"
         self.secret.write_bytes(SECRET)
         self.is_allowed = partial(is_path_allowed, roots=[self.media], unrestricted=False,
-                                  state_dir=root / "data")
-        self.history = RenameHistory(root / "data" / "history.json")
+                                  state_dir=self.data)
+        self.history = RenameHistory(self.data / "history.json")
 
     def outside_names(self):
         return sorted(os.listdir(self.outside))
@@ -189,6 +196,81 @@ class UndoTest(Library):
             self.assertEqual(self.revert(entry), (True, "ok"))
         self.assertEqual((self.outside / "clip.mp4").read_bytes(), SECRET)
         self.assertEqual(os.listdir(swaps[0]), [])
+
+
+
+class SidecarTest(Library):
+    def write(self):
+        return write_sidecar_file(self.second / "Scene.nfo", NFO, False, self.data / "sidecar-backups",
+                                  is_allowed=self.is_allowed)
+
+    def test_a_folder_swapped_after_it_is_pinned_cannot_redirect_a_sidecar_write(self):
+        (self.outside / "Scene.nfo").write_bytes(SECRET)
+        swaps = []
+        real_lstat = sidecars._lstat_or_none
+
+        def swapped_then_read(path):
+            if not swaps:
+                swaps.append(swap_for_link(self.second, self.outside))
+            return real_lstat(path)
+        with mock.patch.object(sidecars, "_lstat_or_none", side_effect=swapped_then_read):
+            receipt = self.write()
+        self.assertEqual(receipt.path, self.second / "Scene.nfo", "the receipt names the real path")
+        self.assertEqual((self.outside / "Scene.nfo").read_bytes(), SECRET)
+        self.assertEqual((swaps[0] / "Scene.nfo").read_bytes(), NFO)
+
+    def test_a_sidecar_write_into_a_folder_swapped_before_it_is_pinned_is_refused(self):
+        (self.outside / "Scene.nfo").write_bytes(SECRET)
+        swap_for_link(self.second, self.outside)
+        with self.assertRaises(PathRefused):
+            self.write()
+        self.assertEqual((self.outside / "Scene.nfo").read_bytes(), SECRET)
+
+
+class DuplicateTest(Library):
+    def setUp(self):
+        super().setUp()
+        self.keep = self.first / "keep.mp4"
+        self.keep.write_bytes(VIDEO)
+        self.duplicate = self.second / "copy.mp4"
+        self.duplicate.write_bytes(VIDEO)
+        (self.outside / "copy.mp4").write_bytes(SECRET)
+
+    def identities(self):
+        return FileIdentity.of(os.lstat(self.keep)), FileIdentity.of(os.lstat(self.duplicate))
+
+    def settle_with_swap(self, as_hardlink):
+        """Settle the duplicate, with its folder swapped right after both files are checked."""
+        identities, checks, swaps = self.identities(), [], []
+        real_check = dedupe.identity_matches
+
+        def checked_then_swapped(path, expected):
+            matched = real_check(path, expected)
+            checks.append(path)
+            if len(checks) == len(identities):
+                swaps.append(swap_for_link(self.second, self.outside))
+            return matched
+        with mock.patch.object(dedupe, "identity_matches", side_effect=checked_then_swapped):
+            refusal = settle_duplicate(self.keep, self.duplicate, *identities, as_hardlink=as_hardlink,
+                                       is_allowed=self.is_allowed)
+        self.assertIsNone(refusal)
+        self.assertEqual((self.outside / "copy.mp4").read_bytes(), SECRET)
+        return swaps[0]
+
+    def test_a_folder_swapped_after_the_check_cannot_redirect_a_delete(self):
+        aside = self.settle_with_swap(as_hardlink=False)
+        self.assertFalse((aside / "copy.mp4").exists())
+
+    def test_a_folder_swapped_after_the_check_cannot_redirect_a_hardlink(self):
+        aside = self.settle_with_swap(as_hardlink=True)
+        self.assertEqual(os.stat(aside / "copy.mp4").st_ino, os.stat(self.keep).st_ino)
+
+    def test_a_duplicate_in_a_folder_swapped_before_it_is_pinned_is_refused(self):
+        identities = self.identities()
+        swap_for_link(self.second, self.outside)
+        with self.assertRaises(PathRefused):
+            settle_duplicate(self.keep, self.duplicate, *identities, as_hardlink=False, is_allowed=self.is_allowed)
+        self.assertEqual((self.outside / "copy.mp4").read_bytes(), SECRET)
 
 
 if __name__ == "__main__":

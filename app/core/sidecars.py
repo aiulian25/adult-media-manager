@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Optional
 
 from app.core.dedupe import FileIdentity
-from app.core.file_commit import copy_attributes, flush_to_disk
+from app.core.file_commit import copy_attributes, flush_to_disk, pinned_entry
 
 ACTION_SIDECAR_CREATED = "sidecar_created"
 ACTION_SIDECAR_REPLACED = "sidecar_replaced"
@@ -80,36 +80,42 @@ def copy_replacing(source: Path, destination: Path) -> None:
 
 
 def write_sidecar_file(path: Path, data: bytes, link_is_ours: bool,
-                       backup_directory: Path) -> Optional[SidecarReceipt]:
-    """Write ``data`` to ``path``. Returns None if it already held exactly that."""
-    status = _lstat_or_none(path)
-    is_link = status is not None and stat.S_ISLNK(status.st_mode)
-    if is_link and not link_is_ours:
-        raise ForeignSidecarLink(f"{path.name} is a link to another file, so it was left as it is")
-    if status is not None and _already_holds(path, status, data):
-        return None
+                       backup_directory: Path, is_allowed=None) -> Optional[SidecarReceipt]:
+    """Write ``data`` to ``path``. Returns None if it already held exactly that.
 
-    backup = None
-    if status is not None:
-        backup_directory.mkdir(parents=True, exist_ok=True)
-        backup = backup_directory / f"{uuid.uuid4().hex}-{path.name}"
-        shutil.copy2(path, backup, follow_symlinks=False)
+    With ``is_allowed`` every step goes through ``path``'s folder, pinned, so a folder
+    swapped for a symlink meanwhile can't redirect the write (S2).
+    """
+    with pinned_entry(path, is_allowed) as reachable:
+        status = _lstat_or_none(reachable)
+        is_link = status is not None and stat.S_ISLNK(status.st_mode)
+        if is_link and not link_is_ours:
+            raise ForeignSidecarLink(f"{path.name} is a link to another file, so it was left as it is")
+        if status is not None and _already_holds(reachable, status, data):
+            return None
 
-    temporary = _temporary_sibling(path)
-    try:
-        # Created with a plain open so a new file gets the normal umask permissions.
-        with open(temporary, "xb") as stream:
-            stream.write(data)
-        if status is not None and not is_link:
-            copy_attributes(path, temporary, replacing_source=True)
-        flush_to_disk(temporary)
-        os.replace(temporary, path)
-    except BaseException:
-        if backup is not None:
-            backup.unlink(missing_ok=True)
-        raise
-    finally:
-        temporary.unlink(missing_ok=True)
+        backup = None
+        if status is not None:
+            backup_directory.mkdir(parents=True, exist_ok=True)
+            backup = backup_directory / f"{uuid.uuid4().hex}-{path.name}"
+            shutil.copy2(reachable, backup, follow_symlinks=False)
+
+        temporary = _temporary_sibling(reachable)
+        try:
+            # Created with a plain open so a new file gets the normal umask permissions.
+            with open(temporary, "xb") as stream:
+                stream.write(data)
+            if status is not None and not is_link:
+                copy_attributes(reachable, temporary, replacing_source=True)
+            flush_to_disk(temporary)
+            os.replace(temporary, reachable)
+        except BaseException:
+            if backup is not None:
+                backup.unlink(missing_ok=True)
+            raise
+        finally:
+            temporary.unlink(missing_ok=True)
+        written = FileIdentity.of(os.lstat(reachable))
 
     before = FileIdentity.of(status) if status is not None else None
-    return SidecarReceipt(path, backup, before, FileIdentity.of(os.lstat(path)))
+    return SidecarReceipt(path, backup, before, written)

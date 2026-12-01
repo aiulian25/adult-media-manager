@@ -13,6 +13,9 @@ import os
 import stat
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Optional
+
+from app.core.file_commit import pinned_entry
 
 HASH_CHUNK_BYTES = 1024 * 1024
 
@@ -122,3 +125,25 @@ def replace_with_hardlink(keep_path: Path, duplicate_path: Path,
         return verified
     finally:
         temporary_link.unlink(missing_ok=True)
+
+
+def settle_duplicate(keep_path: Path, path: Path, keep_identity: FileIdentity,
+                     identity: FileIdentity, *, as_hardlink: bool, is_allowed=None) -> Optional[str]:
+    """Hardlink ``path`` to the kept file, or delete it, while both are still what was
+    verified. Returns why nothing was done (CODE_CHANGED, CODE_ALREADY_LINKED), or None.
+
+    Both folders are pinned for the check and the change, so a folder swapped for a
+    symlink meanwhile can't redirect either one (S2).
+    """
+    with pinned_entry(keep_path, is_allowed) as kept, pinned_entry(path, is_allowed) as duplicate:
+        if not (identity_matches(kept, keep_identity) and identity_matches(duplicate, identity)):
+            return CODE_CHANGED
+        if as_hardlink and identity.data_key == keep_identity.data_key:
+            return CODE_ALREADY_LINKED
+        if as_hardlink:
+            linked = replace_with_hardlink(kept, duplicate, keep_identity, identity)
+            return None if linked else CODE_CHANGED
+        # ponytail: POSIX has no unlink-if-inode, so the file itself swapped in the
+        # instant after the check above still loses. R09 quarantine closes this.
+        duplicate.unlink()
+        return None

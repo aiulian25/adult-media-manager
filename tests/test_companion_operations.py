@@ -161,6 +161,13 @@ class ManualSaveTest(Fixture):
 
 
 class SidecarWriteTest(Fixture):
+    def test_sidecar_writes_go_through_the_pinned_folder(self):
+        """S2: the app hands its path policy to the writer, which pins the folder."""
+        with mock.patch.object(main, "write_sidecar_file", wraps=main.write_sidecar_file) as write:
+            main._write_sidecar(self.root / "Old.nfo", b"<movie/>")
+        self.assertIs(write.call_args.kwargs["is_allowed"], main._is_allowed_path)
+        self.assertEqual((self.root / "Old.nfo").read_bytes(), b"<movie/>")
+
     def test_a_new_nfo_is_removed_by_revert(self):
         self.rename()
         nfo = self.root / "New.nfo"
