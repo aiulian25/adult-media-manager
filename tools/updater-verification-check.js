@@ -94,7 +94,7 @@ function loadUpdateHandlers(asset, downloadsFolder) {
     const handlers = {};
     const installs = [];
     const sandbox = {
-        console: { error() {} }, setImmediate, setTimeout, clearTimeout, process: { env: {}, arch: 'x64' },
+        console: { error() {} }, setImmediate, setTimeout, clearTimeout, process: { env: {} },
         fs, path, require: () => updater,
         ipcMain: { handle: (channel, handler) => { handlers[channel] = handler; } },
         http: {
@@ -130,6 +130,15 @@ function loadUpdateHandlers(asset, downloadsFolder) {
 const releaseAsset = digest => ({ name: 'app_9.9.9_amd64.deb', url: RELEASE_URL, size: RELEASED.length, digest });
 
 (async () => {
+    await check('each package type picks its x64 asset, never an arm64 AppImage', async () => {
+        // A release from before arm64 was dropped carries both, and the AppImage has no x64 suffix.
+        const assets = ['App-1.0.0-arm64.AppImage', 'App-1.0.0.AppImage', 'app_1.0.0_arm64.deb',
+                        'app_1.0.0_amd64.deb', 'app-1.0.0.aarch64.rpm', 'app-1.0.0.x86_64.rpm'].map(name => ({ name }));
+        const picked = type => (updater.pickAsset(assets, type) || {}).name;
+        assert.deepStrictEqual(['appimage', 'deb', 'rpm', 'snap'].map(picked),
+                               ['App-1.0.0.AppImage', 'app_1.0.0_amd64.deb', 'app-1.0.0.x86_64.rpm', undefined]);
+    });
+
     await check('a release digest is read in the form GitHub publishes it', async () => {
         const hex = RELEASED_DIGEST.slice('sha256:'.length);
         assert.strictEqual(updater.releaseDigest(RELEASED_DIGEST.toUpperCase().replace('SHA256:', 'sha256:')), hex);

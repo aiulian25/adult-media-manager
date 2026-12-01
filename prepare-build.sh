@@ -19,24 +19,16 @@ python3 tests/run_checks.py
 # ── Config ────────────────────────────────────────────────────────────────────
 PY_VERSION="3.12.13"
 BUILD_DATE="20260602"
-# Target CPU architecture (F18). x86_64 (default) or aarch64:
-#   bash prepare-build.sh                      → x64 assets (unchanged)
-#   AMM_BUILD_ARCH=aarch64 bash prepare-build.sh → arm64 assets (cross-stage)
-# The bundled dirs are OVERWRITTEN per run — build the matching electron
-# artifact immediately after each pass:
-#   bash prepare-build.sh && npm run build
-#   AMM_BUILD_ARCH=aarch64 bash prepare-build.sh && npm run build:arm64
-ARCH="${AMM_BUILD_ARCH:-x86_64}"
-case "$ARCH" in x86_64|aarch64) ;; *) echo "AMM_BUILD_ARCH must be x86_64 or aarch64"; exit 1;; esac
-HOST_ARCH="$(uname -m)"
-CROSS=""
-[ "$ARCH" != "$HOST_ARCH" ] && CROSS=1
-# sha256 per arch from the release's published SHA256SUMS. A new PY_VERSION or
-# BUILD_DATE needs both replaced: nothing is extracted unless it matches.
-case "$ARCH" in
-    aarch64) PY_SHA256="437c8514d7ebf42db9e989d73971ce49778fd466e5187d753c18234bbd28ad66" ;;
-    *)       PY_SHA256="191b5188b42886fb8a14968d714571e8f3d1cef92ac7ad4c7e24cc4d0929b194" ;;
-esac
+# Releases are x86_64 only (arm64 was dropped after v1.14.1), and the bundled
+# Python must run here to install the packages.
+ARCH="x86_64"
+if [ "$(uname -m)" != "$ARCH" ]; then
+    echo "✗ The packages are built for ${ARCH}, on an ${ARCH} host; this one is $(uname -m)."
+    exit 1
+fi
+# sha256 from the release's published SHA256SUMS. A new PY_VERSION or BUILD_DATE
+# needs it replaced: nothing is extracted unless it matches.
+PY_SHA256="191b5188b42886fb8a14968d714571e8f3d1cef92ac7ad4c7e24cc4d0929b194"
 TARBALL="cpython-${PY_VERSION}+${BUILD_DATE}-${ARCH}-unknown-linux-gnu-install_only_stripped.tar.gz"
 ENCODED_TARBALL="cpython-${PY_VERSION}%2B${BUILD_DATE}-${ARCH}-unknown-linux-gnu-install_only_stripped.tar.gz"
 DOWNLOAD_URL="https://github.com/astral-sh/python-build-standalone/releases/download/${BUILD_DATE}/${ENCODED_TARBALL}"
@@ -44,11 +36,7 @@ DOWNLOAD_URL="https://github.com/astral-sh/python-build-standalone/releases/down
 PYTHON_DIR="bundled-python"
 PACKAGES_DIR="bundled-packages"
 
-echo "Target arch: ${ARCH}$( [ -n "$CROSS" ] && echo ' (cross-staging on '"$HOST_ARCH"')' )"
-
 # ── Download standalone Python ────────────────────────────────────────────────
-# Arch marker instead of executing the binary — a cross-staged aarch64 python
-# cannot run on the build host.
 PY_MARKER="${PYTHON_DIR}/.amm-py"
 # The checksum is part of the marker, so a copy staged before it was checked is replaced.
 WANT_PY="${PY_VERSION}-${ARCH} sha256:${PY_SHA256}"
@@ -106,35 +94,19 @@ else
     rm -rf "$PACKAGES_DIR"
     mkdir -p "$PACKAGES_DIR"
 
-    if [ -n "$CROSS" ]; then
-        # Cross-stage (F18): the bundled aarch64 python can't run here, so the
-        # HOST python downloads prebuilt manylinux aarch64 wheels only — no
-        # source builds can slip in (--only-binary=:all: makes a missing wheel
-        # a HARD ERROR rather than a silently wrong-arch package).
-        python3 -m pip install \
-            --target="${PACKAGES_DIR}" \
-            --platform manylinux2014_aarch64 \
-            --only-binary=:all: \
-            --python-version "${PY_VERSION%.*}" \
-            --implementation cp \
-            --require-hashes \
-            --quiet \
-            -r requirements.lock
-    else
-        "${PYTHON_DIR}/bin/pip3" install \
-            --target="${PACKAGES_DIR}" \
-            --no-deps \
-            --quiet \
-            pip setuptools wheel
+    "${PYTHON_DIR}/bin/pip3" install \
+        --target="${PACKAGES_DIR}" \
+        --no-deps \
+        --quiet \
+        pip setuptools wheel
 
-        # --require-hashes (F5): identical dependency set to the Docker image;
-        # pip refuses any file whose sha256 is not in the lock.
-        "${PYTHON_DIR}/bin/pip3" install \
-            --target="${PACKAGES_DIR}" \
-            --require-hashes \
-            --quiet \
-            -r requirements.lock
-    fi
+    # --require-hashes (F5): identical dependency set to the Docker image;
+    # pip refuses any file whose sha256 is not in the lock.
+    "${PYTHON_DIR}/bin/pip3" install \
+        --target="${PACKAGES_DIR}" \
+        --require-hashes \
+        --quiet \
+        -r requirements.lock
 
     # Remove pip/setuptools from the bundle — not needed at runtime
     rm -rf "${PACKAGES_DIR}/pip" "${PACKAGES_DIR}/pip-"* \
@@ -170,12 +142,6 @@ MKV_SOURCE="absent"
 MKVEXTRACT_SOURCE="absent"
 AP_SOURCE="absent"
 FF_SOURCE="absent"
-if [ -n "$CROSS" ]; then
-    echo "⚠ Cross-staging ${ARCH}: skipping mkvpropedit/AtomicParsley bundling (host"
-    echo "  binaries are ${HOST_ARCH}; ldd cannot resolve cross-arch). deb/rpm declare"
-    echo "  them as dependencies and the embed planner falls back to the ffmpeg remux."
-    MKV_SRC=""
-fi
 if [ -n "$MKV_SRC" ]; then
     echo "→ Bundling mkvpropedit from ${MKV_SRC} ..."
     cp -L "$MKV_SRC" "$TOOLS_DIR/bin/mkvpropedit.bin"
@@ -233,7 +199,6 @@ fi
 # the build host: the backend then falls back to PATH and finally the ffmpeg
 # remux, and the deb additionally declares atomicparsley as a dependency.
 AP_SRC="$(command -v AtomicParsley || command -v atomicparsley || true)"
-[ -n "$CROSS" ] && AP_SRC=""
 if [ -n "$AP_SRC" ]; then
     echo "→ Bundling AtomicParsley from ${AP_SRC} ..."
     cp -L "$AP_SRC" "$TOOLS_DIR/bin/AtomicParsley.bin"
@@ -271,7 +236,7 @@ fi
 # PREFERRED: BtbN's pinned GPL build — two binaries with every codec linked in
 # (they need only glibc 2.28+ and libgcc_s from the host), no launcher, no
 # host-lib drift. It replaced johnvansickle's 7.0.2, whose ffprobe crashed reading
-# MPEG-TS. Pinned by release, build and sha256 per arch — the SAME pins as the
+# MPEG-TS. Pinned by release, build and sha256 — the SAME pins as the
 # Dockerfile (tools/ffmpeg-pin-check.py). BtbN keeps each month's last build for
 # about two years, and the pin is always one, so it stays downloadable. The tarball
 # is cached in $TMPDIR (/tmp) so re-runs don't re-download. FALLBACK (download/verify
@@ -280,13 +245,8 @@ fi
 FFSTATIC_RELEASE="autobuild-2026-10-31-12-59"
 FFSTATIC_BUILD="ffmpeg-n8.1.3-27-g8dca1586f4"
 FFSTATIC_BRANCH="8.1"
-# Per-arch builds from the same release (F18): both sha256-pinned.
-case "$ARCH" in
-    aarch64) FFSTATIC_ARCHNAME="linuxarm64"
-             FFSTATIC_SHA256="a08c0ee6e1c4e02139344b303002dcc7c37cf125d639f1fbd15dabee40fcb525" ;;
-    *)       FFSTATIC_ARCHNAME="linux64"
-             FFSTATIC_SHA256="41e9c565594c390622cf968d82fa4135d9e9a11d06c1515644288cbc844e3380" ;;
-esac
+FFSTATIC_ARCHNAME="linux64"
+FFSTATIC_SHA256="41e9c565594c390622cf968d82fa4135d9e9a11d06c1515644288cbc844e3380"
 FFSTATIC_ASSET="${FFSTATIC_BUILD}-${FFSTATIC_ARCHNAME}-gpl-${FFSTATIC_BRANCH}"
 FFSTATIC_URLS="https://github.com/BtbN/FFmpeg-Builds/releases/download/${FFSTATIC_RELEASE}/${FFSTATIC_ASSET}.tar.xz"
 FFSTATIC_TAR="${TMPDIR:-/tmp}/amm-${FFSTATIC_ASSET}.tar.xz"
@@ -327,10 +287,6 @@ else
     done
 fi
 
-if [ -z "$ffmpeg_static_ok" ] && [ -n "$CROSS" ]; then
-    echo "✗ Cross-staging ${ARCH}: the pinned ffmpeg is REQUIRED (no ldd fallback cross-arch)."
-    exit 1
-fi
 if [ -z "$ffmpeg_static_ok" ] && [ "${AMM_ALLOW_HOST_FFMPEG:-}" != "1" ]; then
     echo "✗ Pinned ffmpeg ${WANT_FF} could not be fetched and verified. A release ships the"
     echo "  pinned build; to package this host's ffmpeg instead (recorded as host-copy in"
@@ -377,24 +333,14 @@ python3 tools/build-manifest.py native --arch "$ARCH" --tools-dir "$TOOLS_DIR" \
     --tool "ffmpeg=${FF_SOURCE}" --tool "ffprobe=${FFPROBE_SOURCE}" \
     --tool "mkvpropedit=${MKV_SOURCE}" --tool "mkvextract=${MKVEXTRACT_SOURCE}" \
     --tool "atomicparsley=${AP_SOURCE}" \
-    $( [ -z "$CROSS" ] && echo --run-tools ) \
+    --run-tools \
     --output "$TOOLS_DIR/build-manifest.json"
-python3 tools/verify-release.py --arch "$ARCH"
+python3 tools/verify-release.py --staged
 
 # ── Summary ───────────────────────────────────────────────────────────────────
-# Cross-staged binaries can't execute on the build host — report the marker.
-if [ -n "$CROSS" ]; then
-    PY_ACTUAL="Python $(cat "$PY_MARKER" 2>/dev/null || echo "${PY_VERSION}-${ARCH}")"
-else
-    PY_ACTUAL=$("${PYTHON_DIR}/bin/python3" --version)
-fi
 echo ""
 echo "Build assets ready:"
-echo "  Python: ${PY_ACTUAL}  →  ${PYTHON_DIR}/"
+echo "  Python: $("${PYTHON_DIR}/bin/python3" --version)  →  ${PYTHON_DIR}/"
 echo "  Packages ($(du -sh "${PACKAGES_DIR}" | awk '{print $1}')) →  ${PACKAGES_DIR}/"
 echo ""
-if [ -n "$CROSS" ]; then
-    echo "Now run: npm run build:arm64   (assets staged for ${ARCH})"
-else
-    echo "Now run: npm run build"
-fi
+echo "Now run: npm run build"

@@ -11,8 +11,8 @@ sha256, so the Docker build AND prepare-build.sh will fail. Fix before building.
 
 Why this file exists
 --------------------
-Every build target ships the same ffmpeg, a BtbN GPL build pinned by release,
-build and sha256 per architecture, fetched from GitHub by both the Dockerfile and
+Every build target ships the same ffmpeg, a BtbN GPL x86_64 build pinned by
+release, build and sha256, fetched from GitHub by both the Dockerfile and
 `prepare-build.sh`. Two things can go wrong, and neither announces itself:
 
   1. **The pin stops being downloadable.** BtbN publishes a build every day and
@@ -25,10 +25,10 @@ build and sha256 per architecture, fetched from GitHub by both the Dockerfile an
      has to notice a newer build exists.
 
 Cheap by design: reads release metadata from the GitHub API (GitHub records each
-file's sha256), rather than downloading ~280 MB of tarballs.
+file's sha256), rather than downloading a ~140 MB tarball.
 
 Bumping: pick the newest month-end `autobuild-*` release, then update BOTH
-`Dockerfile` (FFMPEG_RELEASE, FFMPEG_BUILD, FFMPEG_BRANCH and the two SHA values)
+`Dockerfile` (FFMPEG_RELEASE, FFMPEG_BUILD, FFMPEG_BRANCH and the SHA value)
 and `prepare-build.sh` (the FFSTATIC_* values), then run
 `tools/ffmpeg-pin-check.py` to confirm they agree.
 """
@@ -43,7 +43,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 API = "https://api.github.com/repos/BtbN/FFmpeg-Builds/releases"
-ARCH_NAMES = {"linux64": "x86_64", "linuxarm64": "aarch64"}
+ARCH_NAMES = {"linux64": "x86_64"}
 TIMEOUT_SECONDS = 30
 RELEASES_PER_PAGE = 100
 MONTH_END_TAG = re.compile(r"^autobuild-(\d{4})-(\d{2})-(\d{2})-")
@@ -62,12 +62,7 @@ def pins() -> dict:
     prepare = (ROOT / "prepare-build.sh").read_text(encoding="utf-8")
     found = {name: re.search(rf'^FFSTATIC_{name}="([^"]+)"$', prepare, re.M).group(1)
              for name in ("RELEASE", "BUILD", "BRANCH")}
-    found["SHA256"] = {
-        "linuxarm64": re.search(r'aarch64\)\s*FFSTATIC_ARCHNAME="linuxarm64"\s*\n\s*FFSTATIC_SHA256="([0-9a-f]{64})"',
-                                prepare).group(1),
-        "linux64": re.search(r'\*\)\s*FFSTATIC_ARCHNAME="linux64"\s*\n\s*FFSTATIC_SHA256="([0-9a-f]{64})"',
-                             prepare).group(1),
-    }
+    found["SHA256"] = {"linux64": re.search(r'^FFSTATIC_SHA256="([0-9a-f]{64})"$', prepare, re.M).group(1)}
     return found
 
 
@@ -152,5 +147,5 @@ if __name__ == "__main__":
               "build and prepare-build.sh will fail. Bump the pin (Dockerfile + prepare-build.sh)\n"
               "to a month-end release that IS published, then run tools/ffmpeg-pin-check.py.")
     else:
-        print("\nOK — the pinned ffmpeg is still downloadable for every architecture.")
+        print("\nOK — the pinned ffmpeg is still downloadable.")
     sys.exit(code)

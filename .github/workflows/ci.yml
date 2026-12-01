@@ -10,17 +10,11 @@ permissions:
 
 jobs:
   checks:
-    runs-on: ${{ matrix.runner }}
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
         python: ["3.11", "3.12"]
-        runner: [ubuntu-24.04, ubuntu-24.04-arm]
-        include:
-          # Only this runner has Chrome, so a skip anywhere else is expected and
-          # stays visible in the log without failing the job.
-          - runner: ubuntu-24.04
-            gate_arguments: --strict
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -38,18 +32,15 @@ jobs:
       # The packaging test reads the pinned ffmpeg from where prepare-build.sh
       # caches it; without it the test skips and --strict fails. The pins are
       # read from prepare-build.sh, so they are written in one place here too.
-      - name: Fetch the pinned ffmpeg (x64)
-        if: runner.arch == 'X64'
+      - name: Fetch the pinned ffmpeg
         run: |
           pin() { sed -n "s/^FFSTATIC_$1=\"\(.*\)\"$/\1/p" prepare-build.sh; }
-          asset="$(pin BUILD)-linux64-gpl-$(pin BRANCH)"
-          sha=$(sed -n '/FFSTATIC_ARCHNAME="linux64"/{n;s/.*FFSTATIC_SHA256="\([0-9a-f]*\)".*/\1/p}' prepare-build.sh)
+          asset="$(pin BUILD)-$(pin ARCHNAME)-gpl-$(pin BRANCH)"
           curl -fL --retry 3 -o "/tmp/amm-$asset.tar.xz" \
             "https://github.com/BtbN/FFmpeg-Builds/releases/download/$(pin RELEASE)/$asset.tar.xz"
-          echo "$sha  /tmp/amm-$asset.tar.xz" | sha256sum -c -
+          echo "$(pin SHA256)  /tmp/amm-$asset.tar.xz" | sha256sum -c -
       # The documented Docker examples run against the image the test names.
-      - name: Pull the image the Docker examples test uses (x64)
-        if: runner.arch == 'X64'
+      - name: Pull the image the Docker examples test uses
         run: docker pull "$(sed -n 's/^IMAGE = "\(.*\)"$/\1/p' tests/test_documented_config.py)"
       - name: Run the regression gate
-        run: python tests/run_checks.py ${{ matrix.gate_arguments }}
+        run: python tests/run_checks.py --strict

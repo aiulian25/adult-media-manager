@@ -32,29 +32,27 @@ const SHA256_DIGEST = /^(?:sha256:)?([0-9a-f]{64})$/i;
 const UNVERIFIABLE = "ERR_UPDATE_UNVERIFIABLE";
 const PARTIAL_NAME_BYTES = 6;
 
-// Suffix per (packageType, arch), matching electron-builder's artifact names:
+// Suffix per package type, matching electron-builder's x64 artifact names
+// (releases are x64 only since v1.14.1):
 //   adult-media-manager_X.Y.Z_amd64.deb / adult-media-manager-X.Y.Z.x86_64.rpm
 //   Adult.Media.Manager-X.Y.Z.AppImage
-// x64 AppImage is the unsuffixed one, so it is matched by exclusion in
-// pickAsset() rather than listed here.
+// The AppImage carries no architecture in its name, so pickAsset() matches it by
+// extension and still refuses an "-arm64.AppImage", which would not run here.
 const SUFFIX = {
-    "deb:x64": "_amd64.deb",
-    "deb:arm64": "_arm64.deb",
-    "rpm:x64": ".x86_64.rpm",
-    "rpm:arm64": ".aarch64.rpm",
-    "appimage:arm64": "-arm64.AppImage",
+    deb: "_amd64.deb",
+    rpm: ".x86_64.rpm",
 };
 
-/** Pick the release asset matching this install's package type + CPU arch.
+/** Pick the release asset matching this install's package type.
  *  `assets` is the list from /api/version → update.assets. Returns the asset
  *  object or null when the release carries no matching package. */
-function pickAsset(assets, pkgType, arch) {
+function pickAsset(assets, pkgType) {
     if (!Array.isArray(assets)) return null;
-    if (pkgType === "appimage" && arch !== "arm64") {
+    if (pkgType === "appimage") {
         return assets.find(a => a && typeof a.name === "string"
             && a.name.endsWith(".AppImage") && !/arm64/i.test(a.name)) || null;
     }
-    const suffix = SUFFIX[`${pkgType}:${arch}`];
+    const suffix = SUFFIX[pkgType];
     if (!suffix) return null;
     return assets.find(a => a && typeof a.name === "string" && a.name.endsWith(suffix)) || null;
 }

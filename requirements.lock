@@ -3,11 +3,11 @@
 # Installed with --require-hashes by BOTH build paths, so Docker and the
 # desktop bundle contain the identical dependency set:
 #   Dockerfile            → pip install --require-hashes -r requirements.lock
-#   prepare-build.sh      → same file, per-arch wheels selected from these hashes
+#   prepare-build.sh      → same file, the matching wheels selected from these hashes
 #
-# Verified to resolve identically on all four release targets:
-#   cp311 x86_64 / cp311 aarch64  (Docker python:3.11-slim, multi-arch)
-#   cp312 x86_64 / cp312 aarch64  (bundled python-build-standalone 3.12)
+# Verified to resolve identically on both release targets:
+#   cp311 x86_64  (Docker python:3.11-slim)
+#   cp312 x86_64  (bundled python-build-standalone 3.12)
 #
 # Hashes cover EVERY file published for each pinned version, so whichever
 # wheel pip selects for a platform is authorised while the version stays

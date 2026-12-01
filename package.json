@@ -11,8 +11,7 @@
   "homepage": "https://github.com/adult-media-manager/adult-media-manager",
   "scripts": {
     "start": "electron .",
-    "build": "python3 tools/verify-release.py --arch x86_64 && electron-builder --linux",
-    "build:arm64": "python3 tools/verify-release.py --arch aarch64 && electron-builder --linux AppImage:arm64 deb:arm64 rpm:arm64",
+    "build": "python3 tools/verify-release.py --staged && electron-builder --linux",
     "check": "python3 tests/run_checks.py",
     "check:ci": "python3 tests/run_checks.py --strict",
     "check:ui": "node tools/ui-geometry-check.js"

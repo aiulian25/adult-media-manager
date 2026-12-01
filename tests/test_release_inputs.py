@@ -2,8 +2,8 @@
 
 prepare-build.sh extracted the standalone Python without checking it, quietly
 packaged the build host's ffmpeg when the pinned one could not be fetched, and
-nothing stopped an arm64 staging from going into the x64 packages. The support
-report could only say whether a tool was found, not which copy it was.
+nothing stopped a binary for another CPU from going into the x86_64 packages. The
+support report could only say whether a tool was found, not which copy it was.
 """
 
 import hashlib
@@ -30,17 +30,17 @@ from app.core.api_guard import PUBLIC_API_PATHS
 REPOSITORY = Path(__file__).resolve().parent.parent
 
 
-def _ffmpeg_pin(name: str) -> str:
+def _prepare_pin(name: str) -> str:
     prepare = (REPOSITORY / "prepare-build.sh").read_text(encoding="utf-8")
-    return re.search(rf'^FFSTATIC_{name}="([^"]+)"$', prepare, re.M).group(1)
+    return re.search(rf'^{name}="([^"]+)"$', prepare, re.M).group(1)
 
 
 # prepare-build.sh's own pins and cache path, so this test never carries a third copy.
-FFMPEG_BUILD = _ffmpeg_pin("BUILD")
-FFMPEG_ASSET = f"{FFMPEG_BUILD}-linux64-gpl-{_ffmpeg_pin('BRANCH')}"
+PYTHON_SHA256 = _prepare_pin("PY_SHA256")
+FFMPEG_BUILD = _prepare_pin("FFSTATIC_BUILD")
+FFMPEG_ASSET = f"{FFMPEG_BUILD}-{_prepare_pin('FFSTATIC_ARCHNAME')}-gpl-{_prepare_pin('FFSTATIC_BRANCH')}"
 FFMPEG_CACHE = Path("/tmp") / f"amm-{FFMPEG_ASSET}.tar.xz"
-FFMPEG_AMD64_SHA256 = re.search(r'\*\)\s*FFSTATIC_ARCHNAME="linux64"\s*\n\s*FFSTATIC_SHA256="([0-9a-f]{64})"',
-                                (REPOSITORY / "prepare-build.sh").read_text(encoding="utf-8")).group(1)
+FFMPEG_SHA256 = _prepare_pin("FFSTATIC_SHA256")
 COPIED_FILES = ("prepare-build.sh", "package.json", "package-lock.json", "Dockerfile",
                 "requirements.lock", "requirements.txt", "tools/build-manifest.py",
                 "tools/verify-release.py", "app/__init__.py", "app/core/__init__.py", "app/core/tools.py")
@@ -105,31 +105,31 @@ class ArchitectureTest(unittest.TestCase):
 
     def test_a_matching_staging_passes(self):
         os.symlink("/usr/lib/does-not-matter.so", self.root / "bundled-packages" / "link.so")
-        self.assertEqual(verifier.staging_problems(self.root, "x86_64"), [])
+        self.assertEqual(verifier.staging_problems(self.root), [])
 
-    def test_a_binary_for_the_other_cpu_fails(self):
+    def test_a_binary_for_another_cpu_fails(self):
         (self.root / "bundled-packages" / "module.so").write_bytes(ELF_AARCH64)
-        problems = verifier.staging_problems(self.root, "x86_64")
-        self.assertEqual(problems, ["bundled-packages/module.so is built for aarch64, not x86_64"])
+        problems = verifier.staging_problems(self.root)
+        self.assertEqual(problems, ["bundled-packages/module.so is built for ELF machine 183, not x86_64"])
 
-    def test_staging_for_one_cpu_cannot_be_packed_for_the_other(self):
-        problems = verifier.staging_problems(self.root, "aarch64")
-        self.assertIn("bundled-python/python3 is built for x86_64, not aarch64", problems)
-        self.assertTrue(any("records x86_64, not aarch64" in problem for problem in problems))
+    def test_a_staging_left_from_another_cpu_fails(self):
+        self.manifest(arch="aarch64")
+        self.assertEqual(verifier.staging_problems(self.root),
+                         [f"{verifier.MANIFEST} records aarch64, not x86_64"])
 
     def test_a_missing_or_stale_manifest_fails(self):
         self.manifest(app_version="0.0.1")
-        self.assertTrue(any("records version 0.0.1" in p for p in verifier.staging_problems(self.root, "x86_64")))
+        self.assertTrue(any("records version 0.0.1" in p for p in verifier.staging_problems(self.root)))
         (self.root / verifier.MANIFEST).unlink()
-        self.assertTrue(any("is missing" in p for p in verifier.staging_problems(self.root, "x86_64")))
+        self.assertTrue(any("is missing" in p for p in verifier.staging_problems(self.root)))
 
     def test_nothing_staged_fails(self):
         shutil.rmtree(self.root / "bundled-tools")
-        self.assertEqual(verifier.staging_problems(self.root, "x86_64"),
+        self.assertEqual(verifier.staging_problems(self.root),
                          ["bundled-tools/ is missing — run prepare-build.sh"])
 
 
-@unittest.skipUnless(platform.machine() in verifier.MACHINES and shutil.which("bash"), "needs bash on x86_64 or aarch64")
+@unittest.skipUnless(platform.machine() == verifier.ARCH and shutil.which("bash"), "needs bash on x86_64")
 class PrepareBuildTest(unittest.TestCase):
     """prepare-build.sh in a throwaway copy, with a curl that never reaches the network."""
 
@@ -144,13 +144,12 @@ class PrepareBuildTest(unittest.TestCase):
         executable(self.root / "tests" / "run_checks.py", "")
         executable(Path(self.directory.name) / "bin" / "curl",
                    '#!/bin/sh\nwhile [ "$1" != "-o" ]; do shift; done\necho "not the real file" > "$2"\n')
-        self.arch = platform.machine()
 
     def tearDown(self):
         self.directory.cleanup()
 
     def run_build(self, **variables):
-        environment = dict(os.environ, AMM_BUILD_ARCH=self.arch, TMPDIR=str(self.cache),
+        environment = dict(os.environ, TMPDIR=str(self.cache),
                            PATH=f"{Path(self.directory.name) / 'bin'}:{os.environ['PATH']}", **variables)
         environment.pop("PYTHONPATH", None)
         return subprocess.run(["bash", "prepare-build.sh"], cwd=self.root, env=environment,
@@ -164,14 +163,20 @@ class PrepareBuildTest(unittest.TestCase):
         """What an earlier verified run left behind, so the run reaches the tools."""
         script = (self.root / "prepare-build.sh").read_text()
         version = re.search(r'^PY_VERSION="([^"]+)"', script, re.MULTILINE).group(1)
-        pins = dict(re.findall(r'(aarch64|\*)\)\s+PY_SHA256="(\w+)"', script))
-        checksum = pins["aarch64" if self.arch == "aarch64" else "*"]
         executable(self.root / "bundled-python" / "bin" / "python3", "#!/bin/sh\necho Python 3.12.13\n")
-        (self.root / "bundled-python" / ".amm-py").write_text(f"{version}-{self.arch} sha256:{checksum}\n")
+        (self.root / "bundled-python" / ".amm-py").write_text(f"{version}-{verifier.ARCH} sha256:{PYTHON_SHA256}\n")
         packages = self.root / "bundled-packages"
         packages.mkdir()
         lock_hash = self.shell("sha256sum requirements.lock requirements.txt | sha256sum | awk '{print $1}'")
-        (packages / ".req-hash").write_text(f"{lock_hash}-{self.arch}\n")
+        (packages / ".req-hash").write_text(f"{lock_hash}-{verifier.ARCH}\n")
+
+    def test_another_cpu_is_refused_before_anything_is_staged(self):
+        """Releases are x86_64 only, and the bundled Python has to run on the build host."""
+        executable(Path(self.directory.name) / "bin" / "uname", "#!/bin/sh\necho aarch64\n")
+        result = self.run_build()
+        self.assertEqual(result.returncode, 1, result.stdout[-2000:])
+        self.assertIn("on an x86_64 host; this one is aarch64", result.stdout)
+        self.assertFalse((self.root / "bundled-python").exists())
 
     def test_a_python_download_that_does_not_match_is_never_extracted(self):
         result = self.run_build()
@@ -193,18 +198,18 @@ class PrepareBuildTest(unittest.TestCase):
         result = self.run_build(AMM_ALLOW_HOST_FFMPEG="1")
         self.assertEqual(result.returncode, 0, result.stdout[-2000:] + result.stderr[-2000:])
         manifest = json.loads((self.root / "bundled-tools" / "build-manifest.json").read_text())
-        self.assertEqual(manifest["arch"], self.arch)
+        self.assertEqual(manifest["arch"], verifier.ARCH)
         self.assertEqual(manifest["tools"]["ffmpeg"]["source"], "host-copy")
         self.assertTrue(manifest["tools"]["ffmpeg"]["version"].startswith("ffmpeg version"))
         real = self.root / "bundled-tools" / "bin" / "ffmpeg.bin"
         self.assertEqual(manifest["tools"]["ffmpeg"]["sha256"], hashlib.sha256(real.read_bytes()).hexdigest())
-        self.assertIn(f"staged for {self.arch}", result.stdout)
+        self.assertIn(f"staged for {verifier.ARCH}", result.stdout)
 
-    @unittest.skipUnless(platform.machine() == "x86_64" and FFMPEG_CACHE.is_file(), "needs the cached pinned ffmpeg")
+    @unittest.skipUnless(FFMPEG_CACHE.is_file(), "needs the cached pinned ffmpeg")
     def test_the_pinned_ffmpeg_is_recorded_with_its_version(self):
         cached = self.cache / FFMPEG_CACHE.name
         shutil.copy(FFMPEG_CACHE, cached)
-        if hashlib.sha256(cached.read_bytes()).hexdigest() != FFMPEG_AMD64_SHA256:
+        if hashlib.sha256(cached.read_bytes()).hexdigest() != FFMPEG_SHA256:
             self.skipTest("the cached tarball is not the pinned one")
         self.stage_python_and_packages()
         result = self.run_build()
@@ -213,8 +218,7 @@ class PrepareBuildTest(unittest.TestCase):
         for tool in ("ffmpeg", "ffprobe"):
             self.assertEqual(manifest["tools"][tool]["source"], "pinned-static")
             self.assertIn(FFMPEG_BUILD.removeprefix("ffmpeg-"), manifest["tools"][tool]["version"])
-        self.assertEqual(manifest["python"]["sha256"],
-                         "191b5188b42886fb8a14968d714571e8f3d1cef92ac7ad4c7e24cc4d0929b194")
+        self.assertEqual(manifest["python"]["sha256"], PYTHON_SHA256)
 
 
 class ToolReportTest(unittest.TestCase):

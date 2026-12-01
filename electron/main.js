@@ -490,7 +490,7 @@ ipcMain.handle("dialog:open", async (_e, mode) => {
 });
 
 // ── Software update: download / install / restart ────────────────────────────
-// One click downloads the release asset for THIS install (type + arch) into
+// One click downloads the release asset for THIS install's package type into
 // ~/Downloads, verified against the GitHub release's size and sha256 digest.
 // A second click installs it: deb/rpm through the system package manager under
 // polkit authorization (the user approves in the OS's own dialog; apt/dnf do
@@ -539,10 +539,9 @@ ipcMain.handle("update:download", async (evt) => {
         if (!info || !info.update) return { ok: false, error: "No update available." };
 
         const pkgType = detectPackageType();
-        const arch = process.arch === "arm64" ? "arm64" : "x64";
-        const asset = pickAsset(info.update.assets || [], pkgType, arch);
+        const asset = pickAsset(info.update.assets || [], pkgType);
         if (!asset) {
-            return { ok: false, error: `Release v${info.update.latest} has no ${pkgType} package for ${arch}.` };
+            return { ok: false, error: `Release v${info.update.latest} has no ${pkgType} package.` };
         }
 
         // basename(): asset names come from our own GitHub release via the

@@ -23,7 +23,6 @@ ARG FFMPEG_BRANCH=8.1
 RUN set -eu; \
     case "$TARGETARCH" in \
       amd64) NAME=linux64;    SHA=41e9c565594c390622cf968d82fa4135d9e9a11d06c1515644288cbc844e3380 ;; \
-      arm64) NAME=linuxarm64; SHA=a08c0ee6e1c4e02139344b303002dcc7c37cf125d639f1fbd15dabee40fcb525 ;; \
       *) echo "unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
     esac; \
     asset="${FFMPEG_BUILD}-${NAME}-gpl-${FFMPEG_BRANCH}"; \
@@ -89,8 +88,7 @@ COPY requirements.txt requirements.lock ./
 # a rebuilt image contains a byte-identical dependency set and a compromised or
 # merely newer upstream release can never enter a build silently. The same lock
 # feeds the deb/rpm/AppImage bundle via prepare-build.sh, so all four targets
-# ship one dependency set. Verified to resolve on cp311 x86_64 AND aarch64
-# (this image is built multi-arch).
+# ship one dependency set. Verified to resolve on cp311 x86_64.
 RUN pip install --no-cache-dir --require-hashes -r requirements.lock && \
     pip uninstall -y setuptools wheel
 # setuptools/wheel are build-time only — nothing in requirements.lock imports them
