@@ -64,6 +64,32 @@ def executable(path: Path, text: str) -> None:
     path.chmod(path.stat().st_mode | stat.S_IXUSR)
 
 
+def _copied_into_the_image() -> set[str]:
+    """Every path the Dockerfile copies from the build context."""
+    dockerfile = (REPOSITORY / "Dockerfile").read_text(encoding="utf-8")
+    copies = re.findall(r"^COPY (?!--from)(.+)$", dockerfile, re.M)
+    return {source for line in copies for source in line.split()[:-1]}
+
+
+def _sent_to_the_builder() -> set[str]:
+    """What .dockerignore lets through: it refuses everything, then names exceptions."""
+    lines = (REPOSITORY / ".dockerignore").read_text(encoding="utf-8").splitlines()
+    return {line[1:] for line in lines if line.startswith("!")}
+
+
+class BuildContextTest(unittest.TestCase):
+    def test_only_what_the_image_copies_is_sent_to_the_builder(self):
+        rules = (REPOSITORY / ".dockerignore").read_text(encoding="utf-8").splitlines()
+        self.assertIn("*", rules, "everything is refused first")
+        self.assertEqual(_sent_to_the_builder(), _copied_into_the_image())
+
+    def test_secrets_and_local_state_are_not_among_the_exceptions(self):
+        for kept_out in (".env", ".git", "node_modules", "dist", "tests", "bundled-python"):
+            with self.subTest(path=kept_out):
+                self.assertFalse(any(allowed.rstrip("/") == kept_out or allowed.startswith(kept_out + "/")
+                                     for allowed in _sent_to_the_builder()))
+
+
 class VersionTest(unittest.TestCase):
     def test_the_repository_carries_one_version(self):
         self.assertEqual(verifier.version_problems(REPOSITORY), [])

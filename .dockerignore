@@ -1,0 +1,14 @@
+# Only what the Dockerfile copies is sent to the builder. Everything else stays
+# on this machine: .env with its API keys, node_modules, build output, tests.
+# A new COPY in the Dockerfile needs its source listed here
+# (tests/test_release_inputs.py holds the two in step).
+*
+!app/
+!requirements.txt
+!requirements.lock
+!tools/build-manifest.py
+!docker-entrypoint.sh
+
+# Bytecode from running the app or its tests on this machine.
+**/__pycache__
+**/*.pyc
