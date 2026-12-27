@@ -136,7 +136,10 @@ async def run_batch() -> tuple:
     # A real temp dir to stage into, and a real file so os.replace has something.
     m._EMBED_STAGING_DIR = Path(os.environ["DATA_DIR"])
 
-    target = Path(os.environ["DATA_DIR"]) / "Studio - Performer - Scene.mp4"
+    # In a media folder: a file directly in the data folder is app state, which the
+    # embed refuses since it pins the video's folder against the path policy (S2).
+    target = Path(os.environ["DATA_DIR"]) / "library" / "Studio - Performer - Scene.mp4"
+    target.parent.mkdir()
     target.write_bytes(b"x" * 32)
     meta = {"title": "Scene", "poster_url": "http://example.invalid/p.jpg",
             "duration_seconds": 60.0}

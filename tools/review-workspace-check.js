@@ -103,13 +103,15 @@ const reviewOf = page => page.evaluate(() => ({
         check((await reviewOf(first)).revision === restored.revision, 'just viewing a review saves nothing');
 
         // A second tab opens the same review; both change it; the later save is refused.
+        // The edits below are written straight into the page's state, where a real one
+        // goes through a click or a redraw; so they say that the review changed.
         const second = await browser.newPage();
         second.on('dialog', dialog => dialog.dismiss());
         await openApp(second);
         await second.evaluate(id => openReview(id), saved.id);
-        await first.evaluate(() => { matchedResults[1].match = { ...matchedResults[1].match, title: 'First tab' }; });
+        await first.evaluate(() => { matchedResults[1].match = { ...matchedResults[1].match, title: 'First tab' }; markReviewChanged(); });
         await first.waitForFunction(() => _reviewSavedJson.includes('First tab'), WAIT);
-        await second.evaluate(() => { matchedResults[2].match = { ...matchedResults[2].match, title: 'Second tab' }; });
+        await second.evaluate(() => { matchedResults[2].match = { ...matchedResults[2].match, title: 'Second tab' }; markReviewChanged(); });
         await second.waitForFunction(() => _reviewConflict, WAIT);
         const conflictText = await second.evaluate(() => document.getElementById('review-status').textContent);
         check(conflictText.includes(await second.evaluate(() => t('review.conflict'))), 'the second tab is told about the conflict');
@@ -117,13 +119,16 @@ const reviewOf = page => page.evaluate(() => ({
         await second.waitForFunction(() => !_reviewConflict && matchedResults[1].match.title === 'First tab');
         check((await reviewOf(second)).titles[2] === 'Edited 2', "loading the other tab's version replaces this tab's change");
 
-        await first.evaluate(() => { matchedResults[3].match = { ...matchedResults[3].match, title: 'First again' }; });
+        await first.evaluate(() => { matchedResults[3].match = { ...matchedResults[3].match, title: 'First again' }; markReviewChanged(); });
         await first.waitForFunction(() => _reviewSavedJson.includes('First again'), WAIT);
-        await second.evaluate(() => { matchedResults[4].match = { ...matchedResults[4].match, title: 'Second kept' }; });
+        await second.evaluate(() => { matchedResults[4].match = { ...matchedResults[4].match, title: 'Second kept' }; markReviewChanged(); });
         await second.waitForFunction(() => _reviewConflict, WAIT);
         await second.evaluate(() => [...document.querySelectorAll('#review-status button')][1].click());
         await second.waitForFunction(() => !_reviewConflict && _reviewSavedJson.includes('Second kept'), WAIT);
-        const copies = await second.evaluate(async () => (await (await fetch('/api/review-sessions')).json()).sessions);
+        const sessions = await second.evaluate(async () => (await (await fetch('/api/review-sessions')).json()).sessions);
+        // Other browser checks share this server and may save reviews of their own;
+        // this check's reviews are the ones named after its folder.
+        const copies = sessions.filter(s => s.name.startsWith(path.basename(folder)));
         const kept = await reviewOf(second);
         check(copies.length === 2 && kept.id !== saved.id && copies.some(s => s.id === saved.id),
               "keeping this tab's version saves it as a copy beside the other", copies.map(s => s.name).join(' | '));

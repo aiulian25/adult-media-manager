@@ -977,6 +977,7 @@ input.input-error {
    flex column), preserving the previous spacing. */
 .conf-badge-slot,
 .conf-evidence-slot { display: contents; }
+.conf-review-reason { color: var(--warning); }
 
 .match-header-panel { padding: 20px; margin-bottom: 15px; }
 .match-zero-panel   { margin-bottom: 15px; }
@@ -2981,19 +2982,74 @@ details[open] > .sf-head .sf-when-open   { display: inline; }
 #manual-performers-list .chip-arrow,
 #manual-performers-list .chip-remove { cursor: pointer; }
 
-/* Access token prompt (shown only when the server sets AMM_API_TOKEN) */
-.access-dialog {
-    width: min(380px, calc(100vw - 32px));
-    padding: 20px;
+/* ═══ Sign-in screen: covers the app until the server lets this browser in ═══ */
+.login-screen {
+    position: fixed;
+    inset: 0;
+    z-index: calc(var(--layer-confirm) + 1);
+    display: flex;
+    flex-direction: column;
+    overflow-y: auto;
+    background: var(--ground);
     color: var(--text-primary);
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
 }
-.access-dialog::backdrop { background: rgba(0, 0, 0, 0.7); }
-.access-dialog form { display: flex; flex-direction: column; gap: 12px; }
-.access-dialog h3, .access-dialog p { margin: 0; }
-.access-dialog p { font-size: 0.85rem; color: var(--text-secondary); }
-.access-dialog .access-error { color: var(--error); min-height: 1.2em; }
+.login-bar {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 14px 18px;
+    border-bottom: 1px solid var(--border-soft);
+    font-weight: 600;
+}
+.login-bar img { border-radius: 50%; }
+.login-main {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 20px;
+    padding: 32px 20px;
+    text-align: center;
+}
+.login-logo { border-radius: 50%; }
+.login-heading h1 { margin: 0; font-size: 28px; font-weight: 700; line-height: 1.2; }
+.login-heading p { margin: 8px 0 0; font-size: 15px; color: var(--text-secondary); }
+.login-form {
+    width: 100%;
+    max-width: 380px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    text-align: left;
+}
+.login-form > label:first-child { font-size: 13px; font-weight: 600; }
+.login-row { display: flex; flex-wrap: wrap; gap: 8px; }
+.login-row .glass-input { flex: 1; min-width: 180px; height: 42px; }
+.login-row .btn { height: 42px; padding: 0 20px; }
+.login-keep {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-height: 40px;
+    font-size: 13.5px;
+    color: var(--text-secondary);
+    cursor: pointer;
+}
+.login-keep input { width: 18px; height: 18px; accent-color: var(--primary); }
+.login-error { margin: 0; min-height: 20px; font-size: 13px; color: var(--error); }
+.login-help { max-width: 420px; margin: 0; font-size: 12.5px; line-height: 1.6; color: var(--text-muted); }
+.login-insecure {
+    max-width: 420px; margin: 0; padding: 10px 12px; border-radius: 8px;
+    font-size: 12.5px; line-height: 1.6; color: var(--warning); background: var(--warn-soft);
+}
+.login-footer { padding: 14px 20px; font-size: 12.5px; text-align: center; color: var(--text-muted); }
+
+/* Settings → Access password */
+.access-fields { display: flex; flex-direction: column; gap: 8px; margin: 10px 0; max-width: 380px; }
+.access-message { margin: 8px 0 0; min-height: 1.2em; font-size: 0.85rem; color: var(--text-secondary); }
+.access-message.is-error { color: var(--error); }
+.access-message.is-done { color: var(--success); }
 
 /* ═══ Saved review workspaces (R03) ═══ */
 .review-status {
@@ -3041,6 +3097,8 @@ details[open] > .sf-head .sf-when-open   { display: inline; }
 
 /* ═══ Keyboard review and commands (R14) ═══ */
 .match-item.is-current { outline: 2px solid var(--accent); outline-offset: 2px; }
+/* A row of the expanded list whose card is built when it nears the screen. */
+.match-placeholder { min-height: 150px; align-items: center; color: var(--text-muted); }
 .match-item.is-current:focus { outline: 2px solid var(--accent); }
 .conf-later {
     display: inline-block; margin-bottom: 6px; padding: 2px 8px; border-radius: 10px;

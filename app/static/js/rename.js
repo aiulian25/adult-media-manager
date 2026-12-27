@@ -2,10 +2,8 @@
 async function renameFiles() {
     if (matchedResults.length === 0) return;
 
-    // Only process user-checked matches (default: all matched)
-    const indicesToRename = selectedMatchIndices.size > 0
-        ? [...selectedMatchIndices].sort((a, b) => a - b)
-        : matchedResults.map((r, i) => r.match ? i : null).filter(i => i !== null);
+    // Only the ticked matches: nothing ticked means nothing to rename.
+    const indicesToRename = [...selectedMatchIndices].sort((a, b) => a - b);
 
     const operations = indicesToRename
         .map(i => matchedResults[i])
@@ -16,7 +14,8 @@ async function renameFiles() {
             file_data: r.original,
             template: template.value,
             flat: flatRename.checked,
-            performer_limit: _performerLimit()
+            performer_limit: _performerLimit(),
+            disputed: _isUndecided(r)
         }));
 
     // Natural/alphabetical processing order ("2 Alex" before "10 Brandi"),
@@ -549,6 +548,8 @@ function _applyRenameResults(results, embedJobId) {
     );
     matchedResults = matchedResults.filter(r => !successfulPaths.has(r.original.path));
     selectedMatchIndices = new Set();
+    // The server's answer changed the review with no click and no redraw.
+    markReviewChanged();
 
     if (embedJobId) {
         _pollEmbedStatus(embedJobId, results.length);

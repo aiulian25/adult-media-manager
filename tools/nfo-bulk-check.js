@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 /**
- * Regression guard: Write All NFOs counts confirmed writes, not attempts.
+ * Regression guard: Write selected NFOs counts confirmed writes, not attempts,
+ * and writes only the ticked rows.
  *
  *   node tools/nfo-bulk-check.js
  *
- * No browser, no server: the real writeAllNfos is extracted from match.js and run
+ * No browser, no server: the real writeSelectedNfos is extracted from match.js and run
  * against stubs. It used to add to its count on HTTP errors and disconnects, then
  * report "All NFOs Written" whatever happened.
  */
@@ -39,12 +40,14 @@ const OK_RESPONSE = { ok: true, json: async () => ({ success: true }) };
 const REFUSED_RESPONSE = { ok: false, statusText: 'Conflict', json: async () => ({ detail: 'refused' }) };
 const BROKEN_RESPONSE = { ok: false, statusText: 'Bad Gateway', json: async () => { throw new Error('not JSON'); } };
 
-async function run(behaviours) {
+async function run(behaviours, selected = behaviours.map((_, i) => i)) {
     const elements = {};
     const element = id => (elements[id] = elements[id] || { style: {}, classList: { add() {} }, setAttribute() {} });
     const statuses = [];
     let call = 0;
+    const written = [];
     const sandbox = {
+        selectedMatchIndices: new Set(selected),
         matchedResults: behaviours.map((_, i) => ({ match: { title: `t${i}` }, original: { path: `/m/${i}.mp4` } })),
         document: { getElementById: element },
         progressFill: { style: {} },
@@ -52,19 +55,26 @@ async function run(behaviours) {
         showStatus: (message, kind) => statuses.push({ message, kind }),
         t: (key, values) => `${key}:${JSON.stringify(values || {})}`,
         setTimeout: () => 0,
-        fetch: async () => {
+        fetch: async (_route, request) => {
+            written.push(JSON.parse(request.body).file_path);
             const behaviour = behaviours[call++];
             if (behaviour instanceof Error) throw behaviour;
             return behaviour;
         },
     };
     vm.createContext(sandbox);
-    vm.runInContext([extract('_setNfoButton'), extract('writeAllNfos')].join('\n'), sandbox);
-    await sandbox.writeAllNfos();
-    return { elements, last: statuses[statuses.length - 1] };
+    vm.runInContext([extract('_setNfoButton'), extract('writeSelectedNfos')].join('\n'), sandbox);
+    await sandbox.writeSelectedNfos();
+    return { elements, written, last: statuses[statuses.length - 1] };
 }
 
 (async () => {
+    console.log('selection');
+    const ticked = await run([OK_RESPONSE, OK_RESPONSE, OK_RESPONSE], [2, 0]);
+    check(ticked.written.join() === '/m/0.mp4,/m/2.mp4', 'only the ticked rows are written, in list order', ticked.written.join());
+    const none = await run([OK_RESPONSE], []);
+    check(none.written.length === 0, 'nothing ticked writes nothing');
+
     console.log('all failed');
     const allFailed = await run([REFUSED_RESPONSE, new TypeError('Failed to fetch'), BROKEN_RESPONSE]);
     check(allFailed.last.kind === 'error', 'an all-failed batch reports an error', allFailed.last.message);

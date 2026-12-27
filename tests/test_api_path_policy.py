@@ -240,7 +240,8 @@ class GuardFixture(unittest.TestCase):
         self.addCleanup(main._failed_logins.clear)
 
     def guard_settings(self, *, token, hosts=()):
-        for name, value in (("token", token), ("allowed_hosts", frozenset(hosts))):
+        # These cover the token and the open server; tests/test_login.py covers the password.
+        for name, value in (("token", token), ("allowed_hosts", frozenset(hosts)), ("password_login", False)):
             patcher = mock.patch.object(main._api_guard, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)

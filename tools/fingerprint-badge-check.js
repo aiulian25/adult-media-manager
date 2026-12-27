@@ -35,9 +35,12 @@ const sandbox = {
     MATCH_REVIEW_COVERAGE_MIN: 0.5,
     CONFIDENCE_HIGH_MIN: 80,
     matchedResults: [], selectedMatchIndices: new Set(), displayMatches() {}, showToast() {},
+    resultsContainer: { querySelectorAll: () => [] }, _updateMatchUI() {},
+    RETRIEVED_BY_SCENE_ID: 'scene_id', FINGERPRINT_OSHASH: 'OSHASH', FINGERPRINT_PHASH: 'PHASH',
 };
 vm.createContext(sandbox);
-vm.runInContext(['_matchBadge', '_fingerprintBadge', '_fingerprintNeedsReview', '_matchCategory',
+vm.runInContext(['_matchBadge', '_isPerceptualHit', '_fingerprintBadge', '_fingerprintNeedsReview', '_needsDecision', '_isRecordedScene',
+                 '_matchCategory',
                  '_awaitsRename', 'selectHighConfidence'].map(extract).join('\n\n')
                 + '\nthis.selected = () => selectedMatchIndices;', sandbox);
 
@@ -56,6 +59,15 @@ check(!/verified|exact|near-certain|identical/i.test(shown(phashOnly)), 'and cla
 const oshashOnly = sandbox._matchBadge(row({ queried: ['OSHASH'], candidates: 1, conflicts: [] }));
 check(/Fingerprint hit/.test(oshashOnly) && !/verified|exact|near-certain/i.test(shown(oshashOnly)),
       'an OSHash hit is a fingerprint hit', shown(oshashOnly));
+const both = { queried: ['OSHASH', 'PHASH'], candidates: 1, conflicts: [] };
+check(/Fingerprint hit/.test(sandbox._matchBadge(row({ ...both, matched: ['OSHASH'], phash_distance: 5 }))),
+      'both hashes sent and the file hash matched: a fingerprint hit, not a perceptual one');
+check(/Fingerprint hit/.test(sandbox._matchBadge(row({ ...both, matched: ['OSHASH', 'PHASH'], phash_distance: 0 }))),
+      'both matched: still a fingerprint hit');
+check(/Perceptual match/.test(sandbox._matchBadge(row({ ...both, matched: ['PHASH'], phash_distance: 3 }))),
+      'both sent and only the perceptual hash matched: a perceptual match');
+check(/Perceptual match/.test(sandbox._matchBadge(row({ ...both, matched: [], phash_distance: null }))),
+      'when the provider did not say which matched, the badge goes by what was sent');
 const several = row({ queried: ['OSHASH'], candidates: 3, conflicts: [] });
 check(/Several fingerprint hits/.test(sandbox._matchBadge(several)), 'several scenes are shown as such');
 const conflicting = row({ queried: ['OSHASH'], candidates: 1, conflicts: ['duration'] });

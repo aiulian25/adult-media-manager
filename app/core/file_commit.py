@@ -86,6 +86,19 @@ def pinned_file(path: Path, is_allowed):
     return _pinned(path, "", is_allowed)
 
 
+def inherited_descriptors(arguments) -> tuple[int, ...]:
+    """The descriptors a child process must inherit (``pass_fds``) to reach the pinned
+    paths among its ``arguments``, so a tool acts on the pinned folder or file too (S2)."""
+    found = (_pinned_descriptor(str(argument)) for argument in arguments)
+    return tuple(sorted({descriptor for descriptor in found if descriptor is not None}))
+
+
+def _pinned_descriptor(argument: str) -> Optional[int]:
+    parts, prefix = Path(argument).parts, _DESCRIPTOR_FOLDER.parts
+    is_pinned = len(parts) > len(prefix) and parts[:len(prefix)] == prefix and parts[len(prefix)].isdigit()
+    return int(parts[len(prefix)]) if is_pinned else None
+
+
 def create_sibling_temp(destination: Path, suffix: str) -> Path:
     """Create an empty, private temporary file in the destination's directory."""
     descriptor, name = tempfile.mkstemp(

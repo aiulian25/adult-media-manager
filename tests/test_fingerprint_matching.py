@@ -66,13 +66,14 @@ class Fixture(unittest.TestCase):
         self.addCleanup(self.catalog.close)
         self.decodes = []
 
-        async def decode(path):
+        async def decode(path, duration=None):
             self.decodes.append(path)
             return KNOWN_PHASH
 
         store = main._JsonStore(self.root / "match_cache.json", dict)
+        # One file is matched at a time here, so a lookup does not wait for others to join it.
         for target, value in (("catalog", self.catalog), ("compute_phash_ffmpeg", decode),
-                              ("_match_cache_store", store)):
+                              ("_match_cache_store", store), ("_FP_JOIN_SECONDS", 0)):
             patcher = mock.patch.object(main, target, value)
             patcher.start()
             self.addCleanup(patcher.stop)

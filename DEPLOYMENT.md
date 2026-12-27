@@ -42,7 +42,7 @@ services:
     container_name: adult-media-manager
     restart: unless-stopped
     ports:
-      # Localhost only. For other devices set AMM_BIND=0.0.0.0 and AMM_API_TOKEN.
+      # Localhost only. For other devices set AMM_BIND=0.0.0.0; browsers then sign in.
       - "${AMM_BIND:-127.0.0.1}:${AMM_PORT:-8887}:${AMM_PORT:-8887}"
     environment:
       - AMM_PORT=${AMM_PORT:-8887}
@@ -59,8 +59,9 @@ services:
       - ALL
     cap_add:   # the entrypoint fixes /data ownership as root, then switches to PUID:PGID
       - CHOWN
-      - SETUID
+      - DAC_READ_SEARCH
       - SETGID
+      - SETUID
     deploy:
       resources:
         limits:
@@ -156,7 +157,7 @@ services:
       - traefik
     environment:
       - TPDB_API_KEY=${TPDB_API_KEY:-}
-      - AMM_API_TOKEN=${AMM_API_TOKEN:-}   # or AMM_ALLOWED_HOSTS=amm.yourdomain.com
+      - AMM_API_TOKEN=${AMM_API_TOKEN:-}   # optional, for scripts
     volumes:
       - adult-media-manager-data:/data
       - /mnt/media:/mnt/media
@@ -205,8 +206,8 @@ amm.yourdomain.com {
 }
 ```
 
-Behind any of these proxies, set `AMM_API_TOKEN`, or `AMM_ALLOWED_HOSTS` to the proxy's
-domain name; see [Authentication](#5-authentication).
+Behind any of these proxies browsers sign in with the app's password; see
+[Authentication](#5-authentication).
 
 ---
 
@@ -276,9 +277,11 @@ root only to give `/data` to `PUID:PGID` and check the media mounts, then switch
 start as root, run with `user: "1000:1000"` (or `docker run --user`). `/data` must then
 already belong to that user, and `PUID`/`PGID` no longer apply.
 
-**Limit Capabilities:** the root start needs exactly `CHOWN`, `SETUID` and `SETGID`.
-With `cap_drop: ALL` alone the container exits with
-`failed switching to "1000:1000": operation not permitted`.
+**Limit Capabilities:** the root start needs exactly `CHOWN`, `DAC_READ_SEARCH`, `SETGID`
+and `SETUID`, and the bundled `docker-compose.yml` sets them. With `cap_drop: ALL` alone
+the container exits with `failed switching to "1000:1000": operation not permitted`.
+Without `DAC_READ_SEARCH` a changed `PUID` or `PGID` leaves `/data` with its previous
+owner, because the folder is closed to everyone else and root can then no longer read it.
 ```yaml
 security_opt:
   - no-new-privileges:true
@@ -286,8 +289,9 @@ cap_drop:
   - ALL
 cap_add:
   - CHOWN
-  - SETUID
+  - DAC_READ_SEARCH
   - SETGID
+  - SETUID
 ```
 With `user: "1000:1000"`, `cap_drop: ALL` needs no `cap_add`.
 
@@ -301,16 +305,21 @@ security_opt:
 
 ### 5. Authentication
 
-The API can move, copy and delete files inside your media directories, so anything that can reach the port can do that too. The bundled `docker-compose.yml` publishes on `127.0.0.1` for this reason. To reach AMM from other devices, set both:
+The API can move, copy and delete files inside your media directories, so anything that can reach the port can do that too. The bundled `docker-compose.yml` publishes on `127.0.0.1` for this reason. To reach AMM from other devices, set:
 
 ```bash
 AMM_BIND=0.0.0.0
-AMM_API_TOKEN=$(openssl rand -hex 32)   # store this value; it does not change on its own
 ```
 
-Browsers ask for the token once and keep an HttpOnly cookie. Scripts send it as `X-AMM-Token: <token>` or `Authorization: Bearer <token>`. `/api/health` stays open for health checks. Use HTTPS on anything but a trusted network, because the token and cookie travel with each request.
+**Browsers sign in with the app's password.** AMM makes it on its first start and prints it once in the log (`docker logs adult-media-manager 2>&1 | grep "Sign-in password"`). Change it under Settings → Access password: a new one needs at least 12 characters with a lowercase letter, an uppercase letter, a digit and a symbol, and changing it signs every other device out. Five wrong passwords in a row earn a one-minute wait for the address they came from. Only a scrypt hash is kept, in `/data/password.json`, readable by its owner only and never part of a backup. If the password is lost, delete that file and restart: a new one is printed. The browser keeps an HttpOnly cookie, for 30 days or until it closes if "Keep this device signed in" is unticked. A browser on the server's own machine is asked too.
 
-Requests from another website are refused with or without a token. Without a token, requests naming an unknown domain are refused too, to block DNS rebinding. **If you serve AMM behind a reverse proxy under a domain name without `AMM_API_TOKEN`, add `AMM_ALLOWED_HOSTS=amm.example.com`**, and keep the proxy's `proxy_set_header Host $host` so same-origin checks work.
+**Over plain HTTP, anyone on the network path can read the password and the cookie.** AMM itself serves HTTP only. Opening it to other devices with `AMM_BIND=0.0.0.0` and nothing in front means that every sign-in sends the password unencrypted, and every request after it sends a cookie that works for 30 days. Whoever captures either can move and delete files in your media folders. That is acceptable only on a network where you trust every device, such as a wired home network or a VPN. On Wi-Fi shared with guests, across the internet, or anywhere else, put a reverse proxy with TLS in front (see [Reverse Proxy Setup](#reverse-proxy-setup)) and keep `AMM_BIND` at `127.0.0.1`. The proxy must pass `X-Forwarded-Proto: https`, which is how AMM knows to mark the cookie so that a browser never sends it over HTTP; the Nginx example sets it, and Caddy and Traefik send it by default.
+
+**Scripts use a token.** Set `AMM_API_TOKEN=$(openssl rand -hex 32)` and send it as `X-AMM-Token: <token>` or `Authorization: Bearer <token>`. Nothing is served without a credential. `/api/health` stays open for health checks and then says only that the server is up. The token travels with every request, so the paragraph above applies to it as well.
+
+**A proxy that does its own login** can turn the password off with `AMM_ALLOW_UNAUTHENTICATED=1`. Then, without a token, anyone who can reach the port can use the app, and requests naming an unknown domain are refused to block DNS rebinding: add `AMM_ALLOWED_HOSTS=amm.example.com`.
+
+Requests from another website are refused in every case. Keep the proxy's `proxy_set_header Host $host` so same-origin checks work.
 
 **Artwork downloads.** Posters are fetched only from public internet addresses: a URL whose host resolves to this machine, the local network, a link-local or cloud metadata address, or any other non-public range is skipped, and so is anything over 20 MB or not an image. If your artwork really is served from a local host, name it:
 
@@ -399,6 +408,7 @@ container.
 | In `/data` | What it is | If lost |
 |---|---|---|
 | `settings.json` | Settings saved in the UI, **including API keys** | Re-enter settings and keys |
+| `password.json` | Hash of the sign-in password (never in an app backup) | A new password is printed at the next start |
 | `history.json` | Rename history and undo (a JSON array of entries) | Undo is gone |
 | `sidecar-backups/` | Originals of NFO/artwork files AMM replaced | Undo cannot restore them |
 | `catalog.db` | Tracked files, fingerprints, confirmed matches | Rescan; confirmations are gone |
@@ -563,12 +573,20 @@ Provider answers are already cached in `match_cache.json` (size: `AMM_MATCH_CACH
 
 ### Health Checks
 
-`/api/health` answers without the API token:
+`/api/health` answers without signing in, and then says only that the server is up:
 ```bash
 curl http://localhost:8887/api/health
 ```
 ```json
-{"status": "healthy", "version": "1.12.16", "tpdb_configured": true, "stashdb_configured": false,
+{"status": "healthy"}
+```
+Signed in, or with the API token, it also reports the version, which providers have a
+key and which tools were found:
+```bash
+curl -H "X-AMM-Token: $AMM_API_TOKEN" http://localhost:8887/api/health
+```
+```json
+{"status": "healthy", "version": "1.16.0", "tpdb_configured": true, "stashdb_configured": false,
  "tools": {"ffmpeg": true, "ffprobe": true, "mkvpropedit": true, "atomicparsley": true}}
 ```
 

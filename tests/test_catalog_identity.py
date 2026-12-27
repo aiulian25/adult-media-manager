@@ -58,7 +58,7 @@ class Fixture(unittest.TestCase):
             self.probes.append(path)
             return next(durations)
 
-        def phash(path):
+        def phash(path, duration=None):
             return SPRITE if path.read_bytes()[:1] == b"a" else "abcdefabcdefabcd"
 
         for target, replacement in (("_probe_duration_seconds", probe),
@@ -69,7 +69,7 @@ class Fixture(unittest.TestCase):
 
     def scan(self, compute_phash=True):
         with mock.patch.object(main, "_SCAN_PHASH", compute_phash):
-            known = self.catalog.get_durations([str(self.video)])
+            known = self.catalog.get_scanned([str(self.video)])
             entry = main._build_file_entry(self.video, set(), False, known)
         self.catalog.upsert_scanned([entry])
         main._annotate_catalog_states([entry])

@@ -175,20 +175,30 @@ class TPDBClient:
             print(f"TPDB API error ({self.last_error}): {describe(e)}")
             return []
     
-    async def parse_filename(self, filename: str) -> Optional[TPDBScene]:
+    async def parse_filename(self, filename: str, year: Optional[int] = None,
+                             oshash: Optional[str] = None) -> list[TPDBScene]:
         """
-        Parse filename and search for matching scene.
-        
+        Parse filename and search for matching scenes.
+
         TPDB has intelligent filename parsing that can extract
         site, performer, date, and scene title from filenames.
-        
+
         Args:
-            filename: Filename to parse
-            
+            filename: Filename to parse (a name, never a path)
+            year: the release year, to narrow the answer
+            oshash: the file's OSHash, which TPDB can match on
+
+        ``year`` and ``hash`` are the parameters ThePornDB's own Jellyfin plugin
+        sends with ``parse``. Neither is sent when not given.
+
         Returns:
-            Best matching scene or None
+            Every scene TPDB offers for the name, in its order; the caller ranks them
         """
         params = {"parse": filename}
+        if year:
+            params["year"] = year
+        if oshash:
+            params["hash"] = oshash
 
         self.last_error = None
         try:
@@ -196,14 +206,11 @@ class TPDBClient:
             resp.raise_for_status()
             data = resp.json()
             
-            items = data.get("data", [])
-            if items:
-                return self._parse_scene(items[0])
-            return None
+            return [self._parse_scene(item) for item in data.get("data", [])]
         except httpx.HTTPError as e:
             self.last_error = error_kind(e)
             print(f"TPDB parse error ({self.last_error}): {describe(e)}")
-            return None
+            return []
     
     async def get_scene(self, scene_id: str) -> Optional[TPDBScene]:
         """

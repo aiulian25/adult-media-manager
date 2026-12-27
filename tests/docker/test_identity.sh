@@ -145,6 +145,20 @@ echo "hardened and unusual starts"
 fresh_mounts nnp
 output="$(run_in_container --security-opt no-new-privileges -e PUID=1234 -e PGID=2345 -- sh -c "$IDENTITY_PROBE")"
 contains "works with no-new-privileges" "ID=1234:2345" "$output"
+# The options the bundled docker-compose.yml starts the container with
+# (tests/test_config_contract.py holds the two in step).
+SHIPPED_HARDENING=(--security-opt no-new-privileges --cap-drop ALL
+                   --cap-add CHOWN --cap-add DAC_READ_SEARCH --cap-add SETGID --cap-add SETUID)
+fresh_mounts shipped
+output="$(run_in_container "${SHIPPED_HARDENING[@]}" -e PUID=1234 -e PGID=2345 -- sh -c "$IDENTITY_PROBE")"
+contains "the shipped hardening starts on a fresh data folder" "ID=1234:2345" "$output"
+check "and gives it to PUID:PGID" "1234:2345" "$(stat -c %u:%g "$DATA")"
+fresh_mounts closed
+docker run --rm -v "$DATA:/data" --entrypoint sh "$IMAGE" -c \
+    'mkdir /data/thumbnails && touch /data/thumbnails/kept && chown -R 1000:1000 /data && chmod 750 /data /data/thumbnails'
+output="$(run_in_container "${SHIPPED_HARDENING[@]}" -e PUID=1234 -e PGID=2345 -- \
+    sh -c 'touch /data/written; echo KEPT=$(stat -c %u:%g /data/thumbnails/kept) WRITTEN=$(stat -c %u:%g /data/written)')"
+contains "a data folder closed to its previous owner follows a changed PUID" "KEPT=1234:2345 WRITTEN=1234:2345" "$output"
 fresh_mounts rofs
 output="$(run_in_container --read-only --tmpfs /tmp -e PUID=1234 -e PGID=2345 -- sh -c "$IDENTITY_PROBE")"
 contains "works on a read-only root filesystem" "ID=1234:2345" "$output"

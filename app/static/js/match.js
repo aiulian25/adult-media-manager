@@ -62,12 +62,12 @@ function cancelMatch() {
     if (_matchResolve) { _matchResolve(); _matchResolve = null; }
 }
 
-/** Move received results into matchedResults; matched ones start selected. */
+/** Move received results into matchedResults; only the settled ones start selected. */
 function _takeMatchArrivals() {
     const arrived = _matchArrivals;
     _matchArrivals = [];
     arrived.forEach(result => {
-        if (result.match) selectedMatchIndices.add(matchedResults.length);
+        if (_startsSelected(result)) selectedMatchIndices.add(matchedResults.length);
         matchedResults.push(result);
     });
     return arrived.length;
@@ -79,7 +79,13 @@ function _takeMatchArrivals() {
 function _renderLiveMatches() {
     const focus = _resultsFocusKey();
     if (focus === undefined) { _matchLiveRender.request(); return; }
+    const alreadyListed = matchedResults.length;
     if (!_takeMatchArrivals()) return;
+    if (_canAppendMatchCards(alreadyListed)) {
+        _appendMatchCards(alreadyListed);
+        _restoreResultsFocus(focus);
+        return;
+    }
     const openAlternatives = [...resultsContainer.querySelectorAll('[data-alts]:not([hidden])')]
         .map(panel => panel.closest('[id^="match-item-"]')?.id).filter(Boolean);
     displayMatches(false);
@@ -315,7 +321,7 @@ async function retryFailedLookups(indices = _lookupFailures()) {
                 result[MATCH_ORDER] = matchedResults[target][MATCH_ORDER];
                 matchedResults[target] = result;
                 if (!result.match) return;
-                selectedMatchIndices.add(target);
+                if (_startsSelected(result)) selectedMatchIndices.add(target);
                 fixed++;
             },
         });
@@ -385,9 +391,9 @@ async function writeNfo(index) {
     }
 }
 
-async function writeAllNfos() {
-    const toWrite = matchedResults
-        .map((r, i) => ({ r, i }))
+async function writeSelectedNfos() {
+    const toWrite = [...selectedMatchIndices].sort((a, b) => a - b)
+        .map(i => ({ r: matchedResults[i], i }))
         .filter(({ r }) => r && r.match);
 
     if (toWrite.length === 0) return;
@@ -482,6 +488,13 @@ function _matchBadge(result) {
     if (result.confirmation_unverified) {
         return mk('conf-cached', '☆', t('match.confirm_unverified'), t('match.confirm_unverified_hint'));
     }
+    if (_isRecordedScene(result)) {
+        return mk('conf-verified', '#', t('match.recorded_id'), t('match.recorded_id_hint'));
+    }
+    if (result.second_source && result.second_source.found) {
+        const source = _sourceName(result.second_source.asked);
+        return mk('conf-cached', '⇆', t('match.second_source', { source }), t('match.second_source_hint', { source }));
+    }
     if (result.cached || result.match_method === 'cache') {
         return mk('conf-cached', '⚡', t('match.cached'), t('match.cached_hint'));
     }
@@ -518,10 +531,22 @@ function _withLockedFields(scene, sources) {
     return kept;
 }
 
+const FINGERPRINT_OSHASH = 'OSHASH';
+const FINGERPRINT_PHASH = 'PHASH';
+
+/** Whether the hit rests on the perceptual hash alone. Judged by the hash the
+ *  scene really holds when the provider listed them; otherwise by what was sent,
+ *  which may only have included the perceptual one. */
+function _isPerceptualHit(evidence) {
+    const matched = evidence.matched || [];
+    if (matched.length) return !matched.includes(FINGERPRINT_OSHASH);
+    return (evidence.queried || []).includes(FINGERPRINT_PHASH);
+}
+
 /**
  * A fingerprint badge that says only what the evidence supports (F15): which
- * hashes were looked up, whether more than one scene answered, and whether the
- * file's details disagree. Nothing here claims the file is byte-identical.
+ * hash matched, whether more than one scene answered, and whether the file's
+ * details disagree. Nothing here claims the file is byte-identical.
  */
 function _fingerprintBadge(result, mk) {
     const evidence = result.fingerprint || {};
@@ -534,16 +559,62 @@ function _fingerprintBadge(result, mk) {
         return mk('conf-cached', '⚠', t('match.fingerprint_conflict'),
                   t('match.fingerprint_conflict_hint', { fields }));
     }
-    if ((evidence.queried || []).includes('PHASH')) {
+    if (_isPerceptualHit(evidence)) {
         return mk('conf-verified', '≈', t('match.fingerprint_perceptual'), t('match.fingerprint_perceptual_hint'));
     }
     return mk('conf-verified', '✓', t('match.fingerprint'), t('match.fingerprint_hint'));
+}
+
+const RETRIEVED_BY_SCENE_ID = 'scene_id';
+const PROVIDERS = ['tpdb', 'stashdb'];
+
+/** A provider's name as the page writes it. */
+function _sourceName(source) {
+    return t(`merge.source_${source}`);
+}
+
+/** What an unmatched row says: nothing found, and where it was looked for when
+ *  the second source was asked too. */
+function _noMatchText(result) {
+    const asked = result.second_source && result.second_source.asked;
+    if (!asked) return t('match.no_match');
+    const first = PROVIDERS.find(source => source !== asked);
+    return t('match.no_match_either', { first: _sourceName(first), second: _sourceName(asked) });
+}
+
+/** Looked up by the scene id the file's NFO or the catalog holds, not searched for. */
+function _isRecordedScene(result) {
+    return Boolean(result.ranking) && result.ranking.retrieved_by === RETRIEVED_BY_SCENE_ID;
 }
 
 /** Several scenes or contradicting details: a person decides, not the bulk selector. */
 function _fingerprintNeedsReview(result) {
     const evidence = result.fingerprint;
     return Boolean(evidence && (evidence.candidates > 1 || (evidence.conflicts || []).length));
+}
+
+/** The evidence leaves this suggestion open, however high its score. */
+function _needsDecision(result) {
+    return _fingerprintNeedsReview(result) || (result.review_reasons || []).length > 0;
+}
+
+/** Open, and nobody has ticked, accepted or confirmed it: renamed if asked, never learned from. */
+function _isUndecided(result) {
+    return _needsDecision(result) && !result.approved && !result.user_confirmed;
+}
+
+/** The strongest reason a card is sent for review, said beside its score. */
+function _reviewReasonNote(result) {
+    if (result.user_confirmed) return '';
+    const evidence = result.fingerprint || {};
+    const reasons = [
+        evidence.candidates > 1 && t('match.fingerprint_ambiguous'),
+        (evidence.conflicts || []).length > 0 && t('match.fingerprint_conflict'),
+        ...(result.review_reasons || []).map(reason => t(`match.review_${reason}`)),
+    ].filter(Boolean);
+    if (!reasons.length) return '';
+    return `<span class="conf-evidence conf-review-reason" title="${escapeHtml(t('match.review_hint'))}">⚠ ${
+        escapeHtml(reasons[0])}</span>`;
 }
 
 /**
@@ -591,7 +662,7 @@ function _buildMatchRow({ result, index }) {
         } else if (result.lookup_error) {
             node.querySelector('[data-nomatch]').textContent = `⚠ ${lookupErrorMessage(result.lookup_error)}`;
         } else {
-            node.querySelector('[data-nomatch]').textContent = `❌ ${t('match.no_match')}`;
+            node.querySelector('[data-nomatch]').textContent = `❌ ${_noMatchText(result)}`;
         }
         // Show the file size even with no match so duplicates can be compared and
         // the user can decide which copy to keep.
@@ -611,6 +682,7 @@ function _buildMatchRow({ result, index }) {
             editBtn.before(retryBtn);
         }
         _wireRemoveButton(node, orig);
+        _wireAlternatives(node, result, index, 'match.suggestions');
         return node;
     }
 
@@ -710,14 +782,14 @@ function _buildMatchRow({ result, index }) {
     const bar = node.querySelector('[data-bar]');
     bar.classList.add(band.cls);
     bar.style.setProperty('--confidence', `${result.confidence}%`);
-    const evidenceHtml = _evidenceNote(result);
+    const evidenceHtml = _evidenceNote(result) + _reviewReasonNote(result);
     if (evidenceHtml) {
         const slot = node.querySelector('[data-evidence]');
         slot.innerHTML = evidenceHtml;   // helper output is pre-escaped
         slot.hidden = false;
     }
 
-    // Actions: edit + write-NFO (keep #nfo-btn-${index} id — writeNfo/writeAllNfos use it)
+    // Actions: edit + write-NFO (keep #nfo-btn-${index} id — writeNfo/writeSelectedNfos use it)
     const editBtn = node.querySelector('[data-edit]');
     editBtn.textContent = '✏️';
     editBtn.title = t('match.edit_btn');
@@ -731,24 +803,27 @@ function _buildMatchRow({ result, index }) {
     nfoBtn.addEventListener('click', () => writeNfo(index));
     _wireRemoveButton(node, orig, true);
 
-    // Alternatives (F3): the server returns up to 5 deduped candidates per
-    // match — surface them behind a toggle so a wrong best-match is one click
-    // to fix instead of a full Manual Edit round trip.
-    const alts = result.alternatives;
-    if (Array.isArray(alts) && alts.length) {
-        const altsToggle = node.querySelector('[data-alts-toggle]');
-        const altsPanel = node.querySelector('[data-alts]');
-        altsToggle.textContent = `▾ ${t('match.alternatives', { n: alts.length })}`;
-        altsToggle.hidden = false;
-        altsToggle.addEventListener('click', () => {
-            if (altsPanel.hidden && !altsPanel.childElementCount) {
-                _fillAlternatives(altsPanel, index);   // lazy build on first open
-            }
-            altsPanel.hidden = !altsPanel.hidden;
-        });
-    }
-
+    _wireAlternatives(node, result, index, 'match.alternatives');
     return node;
+}
+
+// Alternatives (F3): the server returns the next-best candidates per file —
+// surface them behind a toggle so a wrong best-match is one click to fix
+// instead of a full Manual Edit round trip. An unmatched file offers the
+// closest scenes the same way.
+function _wireAlternatives(node, result, index, labelKey) {
+    const alts = result.alternatives;
+    if (!Array.isArray(alts) || !alts.length) return;
+    const altsToggle = node.querySelector('[data-alts-toggle]');
+    const altsPanel = node.querySelector('[data-alts]');
+    altsToggle.textContent = `▾ ${t(labelKey, { n: alts.length })}`;
+    altsToggle.hidden = false;
+    altsToggle.addEventListener('click', () => {
+        if (altsPanel.hidden && !altsPanel.childElementCount) {
+            _fillAlternatives(altsPanel, index);   // lazy build on first open
+        }
+        altsPanel.hidden = !altsPanel.hidden;
+    });
 }
 
 // Build the numbered alternative sub-rows for match `index` (F3). textContent
@@ -782,7 +857,12 @@ function _fillAlternatives(panel, index) {
             perfEl.textContent = perfText;
             meta.appendChild(perfEl);
         }
-        const rest = [alt.site, alt.release_date].filter(Boolean).join(' · ');
+        // A scene from another source than the row's match says so: with a second
+        // source asked, the two can offer different scenes for one file.
+        const shown = r.match && r.match.source;
+        const elsewhere = alt.source && PROVIDERS.includes(alt.source) && alt.source !== shown;
+        const rest = [alt.site, alt.release_date, elsewhere ? _sourceName(alt.source) : '']
+            .filter(Boolean).join(' · ');
         if (rest) meta.appendChild(document.createTextNode((perfText ? ' · ' : '') + rest));
         if (meta.childNodes.length) info.appendChild(meta);
         const useBtn = document.createElement('button');
@@ -806,10 +886,11 @@ function useAlternative(index, altIdx) {
     const alt = r.alternatives[altIdx];
     // A reorder belongs to the candidate it was made on, and is not kept when
     // switching away: the one being left returns to the list as suggested.
-    const prev = _candidateAsSuggested(r);
+    const prev = r.match ? _candidateAsSuggested(r) : null;
     _resetCandidateState(r);
     r.alternatives = r.alternatives.slice();
-    r.alternatives[altIdx] = prev;
+    // An unmatched file had nothing to put back: its pick just leaves the list.
+    r.alternatives.splice(altIdx, 1, ...(prev ? [prev] : []));
     const chosen = _withLockedFields(alt, r.field_sources);
     r.field_sources = Object.fromEntries(Object.entries(r.field_sources || {}).filter(([, s]) => s.locked));
     r.match = chosen;
@@ -818,17 +899,21 @@ function useAlternative(index, altIdx) {
     r.confidence = 100;
     r.coverage = null;
     r.match_fields = [];
+    // The reasons were about the candidate being left; this one a person chose.
+    r.review_reasons = [];
+    r.approved = true;
+    selectedMatchIndices.add(index);
     delete r.previous_decision;
     delete r.confirmation_unverified;
     // Confirmed only once the server has recorded it; until then it is a pick.
     r.user_confirmed = false;
-    displayMatches(false);   // preserve selection + filter, re-render the rows
+    _redrawCard(index);
     _confirmOnServer(r, alt, chosen);
 }
 
 // Record `scene` as the file's confirmed match. The row shows it confirmed only
 // once the server has recorded it, and only if it still shows `shown` by then.
-function _confirmOnServer(r, scene, shown, onConfirmed = () => displayMatches(false)) {
+function _confirmOnServer(r, scene, shown, onConfirmed = () => _redrawCard(matchedResults.indexOf(r))) {
     if (!r.original || !r.original.oshash) return;
     fetch('/api/confirm-match', {
         method: 'POST',
@@ -853,48 +938,87 @@ function _confirmOnServer(r, scene, shown, onConfirmed = () => displayMatches(fa
 // instantly and the fetch only fills what changed.
 let _npTimer = null;
 let _namePreviewGeneration = 0;   // only the newest request may paint the cards (F18)
+// The endpoint answers this many rows per request; more are sent in turns.
+const NAME_PREVIEW_BATCH = 500;
 
 function _refreshNamePreviews() {
     clearTimeout(_npTimer);
     _npTimer = setTimeout(_fetchNamePreviews, 300);
 }
 
+/** Everything a row's output name depends on: the naming options and its scene.
+ *  A row whose key is unchanged already shows the right name. */
+function _namePreviewKey(result, options) {
+    return `${options}\n${result.original.path}\n${JSON.stringify(result.match)}`;
+}
+
+/** The rows whose name is not known for the current options, the drawn cards
+ *  first: they are what the reader is looking at. */
+function _rowsWithoutName(options) {
+    const waiting = matchedResults
+        .filter(result => result && result.match && result.original && result.original.path)
+        .map(result => ({ result, key: _namePreviewKey(result, options) }))
+        .filter(({ result, key }) => result._preview_key !== key);
+    const boxes = [...resultsContainer.querySelectorAll('.match-cb[data-index]')];
+    // The cards being looked at go first: every drawn card, or, with more drawn
+    // than one request names ("Show all" on a long list), those on or near the screen.
+    const looked = boxes.length > NAME_PREVIEW_BATCH ? boxes.filter(_isNearTheScreen) : boxes;
+    const first = new Set(looked.map(box => matchedResults[parseInt(box.dataset.index, 10)]));
+    return [...waiting.filter(row => first.has(row.result)), ...waiting.filter(row => !first.has(row.result))];
+}
+
+/** Whether a card is on the screen or within a screen's height of it. */
+function _isNearTheScreen(box) {
+    const card = box.closest('.match-item').getBoundingClientRect();
+    return card.bottom > -window.innerHeight && card.top < 2 * window.innerHeight;
+}
+
+async function _namePreviewBatch(rows, naming) {
+    const resp = await fetch('/api/preview-names', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            operations: rows.map(({ result }) => ({
+                old_path: result.original.path,
+                scene_data: result.match,
+                file_data: previewFileData(result.original),
+            })),
+            ...naming,
+        }),
+    });
+    return resp.ok ? resp.json() : null;
+}
+
 async function _fetchNamePreviews() {
     const generation = ++_namePreviewGeneration;
-    const rows = matchedResults
-        .map(r => ({ r, scene: JSON.stringify(r && r.match) }))
-        .filter(({ r }) => r && r.match && r.original && r.original.path);
-    if (!rows.length) return;
+    const naming = { template: template.value, flat: flatRename.checked, performer_limit: _performerLimit() };
+    const options = JSON.stringify(naming);
+    const rows = _rowsWithoutName(options);
     try {
-        const resp = await fetch('/api/preview-names', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                operations: rows.map(({ r }) => ({
-                    old_path: r.original.path,
-                    scene_data: r.match,
-                    file_data: previewFileData(r.original),
-                })),
-                template: template.value,
-                flat: flatRename.checked,
-                performer_limit: _performerLimit(),
-            }),
-        });
-        if (!resp.ok) return;
-        const { names, same } = await resp.json();
-        // A newer request (another template, limit or row set) has been sent since.
-        if (generation !== _namePreviewGeneration) return;
-        rows.forEach(({ r, scene }, k) => {
-            // A name computed for a scene the row no longer shows is not its name.
-            if (JSON.stringify(r.match) !== scene) return;
-            r._preview_name = names[k] || null;
-            r._preview_same = Array.isArray(same) ? same[k] : null;
-            // Painted where the row is now: removing a file renumbers the rows after it.
-            const index = matchedResults.indexOf(r);
-            if (index === -1) return;
-            _paintOutputName(index, r._preview_name);
-            _refreshOrderNote(index);
-        });
+        let start = 0;
+        while (start < rows.length) {
+            const batch = rows.slice(start, start + NAME_PREVIEW_BATCH);
+            const answer = await _namePreviewBatch(batch, naming);
+            // A newer request (another template, limit or row set) has been sent since.
+            if (generation !== _namePreviewGeneration || !answer) return;
+            // The server names as many rows as it will, which may be fewer than it
+            // was sent. Only those are settled; the rest are asked for next, so no
+            // row goes without a name because two limits fell out of step.
+            const named = Math.min(batch.length, Array.isArray(answer.names) ? answer.names.length : 0);
+            if (!named) return;
+            // Painted where each row is now: removing a file renumbers the rows after it.
+            const position = new Map(matchedResults.map((result, index) => [result, index]));
+            batch.slice(0, named).forEach(({ result, key }, k) => {
+                // A name computed for a scene the row no longer shows is not its name.
+                if (_namePreviewKey(result, options) !== key || !position.has(result)) return;
+                result._preview_name = answer.names[k] || null;
+                result._preview_same = Array.isArray(answer.same) ? answer.same[k] : null;
+                result._preview_key = key;
+                _paintOutputName(position.get(result), result._preview_name);
+                _refreshOrderNote(position.get(result));
+            });
+            start += named;
+        }
     } catch (_) { /* preview is best-effort — cards simply keep the last name */ }
 }
 
@@ -969,6 +1093,7 @@ function _resetCandidateState(result) {
     delete result._flash_performer;
     delete result._preview_name;
     delete result._preview_same;
+    delete result._preview_key;
     result.performer_order_manual = false;
 }
 
@@ -1085,7 +1210,7 @@ function _movePerformerTo(index, from, to) {
     }
     r.performer_order_manual = true;
     r._flash_performer = m.performers[to];   // the moved name, now at position `to`
-    displayMatches(false);   // Output chips refresh via updateTemplatePreview
+    _redrawCard(index);   // Output chips refresh via updateTemplatePreview
 }
 
 function _movePerformer(index, i, d) {
@@ -1099,7 +1224,7 @@ function _resetPerformerOrder(index) {
     m.performers = r._orig_performers.slice();
     if (r._orig_genders) m.performer_genders = r._orig_genders.slice();
     r.performer_order_manual = false;
-    displayMatches(false);
+    _redrawCard(index);
 }
 
 // Wire the per-row "Remove" button. Removing a file hides it from the app for
@@ -1170,12 +1295,19 @@ function _awaitsRename(result) {
     return Boolean(result.match) && !result.match.manual_entry;
 }
 
+/** The one rule for what is ticked without being asked: a person's earlier
+ *  decision, or a High match nothing speaks against. Everything else waits. */
+function _startsSelected(result) {
+    return _awaitsRename(result) && HIGH_BAND_CATEGORIES.includes(_matchCategory(result));
+}
+
 function _matchCategory(result) {
     if (!result.match) return 'unmatched';
     if (result.user_confirmed) return 'confirmed';
     if (result.previous_decision || result.confirmation_unverified) return 'review';
-    if (_fingerprintNeedsReview(result)) return 'review';
-    if (result.match_method === 'fingerprint') return 'high';  // one hit, nothing against it
+    if (_needsDecision(result)) return 'review';
+    // One fingerprint hit, or the scene already on record, with nothing against it.
+    if (result.match_method === 'fingerprint' || _isRecordedScene(result)) return 'high';
     const lowCoverage =
         typeof result.coverage === 'number' && result.coverage < MATCH_REVIEW_COVERAGE_MIN;
     if (result.confidence >= CONFIDENCE_HIGH_MIN && !lowCoverage) return 'high';
@@ -1208,22 +1340,23 @@ function _matchFilterBarHtml(counts) {
 function _bindMatchHeader() {
     const bind = (id, event, handler) => document.getElementById(id)?.addEventListener(event, handler);
     bind('select-all-matches', 'change', event => toggleSelectAllMatches(event.target.checked));
-    bind('write-all-nfo-btn', 'click', () => writeAllNfos());
+    bind('write-all-nfo-btn', 'click', () => writeSelectedNfos());
     bind('patch-open-btn', 'click', () => openPatchModal());
     bind('retry-failed-btn', 'click', () => retryFailedLookups());
     bind('match-filter', 'change', event => setMatchFilter(event.target.value));
     bind('select-high-btn', 'click', () => selectHighConfidence());
 }
 
-function displayMatches(resetSelection = true) {
-    // A full render (new results) selects all matched and shows the unfiltered
-    // list; filter/select re-renders pass false to preserve both.
-    if (resetSelection) {
-        selectedMatchIndices = new Set(
-            matchedResults.map((r, i) => _awaitsRename(r) ? i : null).filter(i => i !== null)
-        );
-        matchFilter = 'all';
-    }
+const MATCH_HEADER_ID = 'match-header';
+const MATCH_ROWS_ID = 'match-rows';
+const MATCH_SHOW_ALL_ID = 'match-show-all';
+const MATCH_ZERO_PANEL = '.match-zero-panel';
+
+/** The header's counts and controls, redrawn in place: it is small, and the
+ *  cards below it are left alone. */
+function _paintMatchHeader() {
+    const header = document.getElementById(MATCH_HEADER_ID);
+    if (!header) return;
     const matchedCount = matchedResults.filter(m => m.match).length;
     const failures = _lookupFailures().length;
 
@@ -1231,23 +1364,173 @@ function displayMatches(resetSelection = true) {
     const counts = { all: matchedResults.length, review: 0, high: 0, confirmed: 0, unmatched: 0 };
     matchedResults.forEach(r => { counts[_matchCategory(r)]++; });
 
-    // Header panel (small, static) built once via innerHTML; rows are cloned from
-    // <template> and appended with windowing below.
-    resultsContainer.innerHTML = `
-        <div class="glass-panel match-header-panel">
+    header.innerHTML = `
             <div class="selection-header">
                 <label class="select-all-label">
                     <input type="checkbox" id="select-all-matches" ${matchedCount > 0 ? 'checked' : ''}>
                     <span>${escapeHtml(t('match.select_all'))}</span>
                 </label>
-                <h3>${escapeHtml(t('match.matched_scenes'))} &nbsp;<span class="selection-count" id="match-sel-count">${matchedCount}</span> / ${matchedResults.length} selected</h3>
-                <button class="glass-btn match-writeall-btn" id="write-all-nfo-btn">📄 ${escapeHtml(t('match.write_all_nfos'))}</button>
+                <h3>${escapeHtml(t('match.matched_scenes'))} &nbsp;<span class="selection-count" id="match-sel-count">${matchedCount}</span> / ${matchedResults.length} selected <span class="conf-review-reason" id="match-uncertain-count" hidden></span></h3>
+                <button class="glass-btn match-writeall-btn" id="write-all-nfo-btn">📄 ${escapeHtml(t('match.write_selected_nfos'))}</button>
                 <button class="glass-btn match-writeall-btn" id="patch-open-btn" type="button">${escapeHtml(t('patch.button'))}</button>
                 ${failures ? `<button class="glass-btn match-writeall-btn" id="retry-failed-btn" type="button">↻ ${escapeHtml(t('match.retry_failed', { n: failures }))}</button>` : ''}
             </div>
-            ${matchedCount > 0 ? _matchFilterBarHtml(counts) : ''}
-        </div>`;
+            ${matchedCount > 0 ? _matchFilterBarHtml(counts) : ''}`;
     _bindMatchHeader();
+}
+
+/** The rows the active filter lists, each with its place in matchedResults. */
+function _listedMatches() {
+    const items = matchedResults.map((result, index) => ({ result, index }));
+    return matchFilter === 'all' ? items : items.filter(item => _matchCategory(item.result) === matchFilter);
+}
+
+const MATCH_WAITING_CLASS = 'match-placeholder';
+const CURRENT_CARD_CLASS = 'is-current';
+// How far beyond the screen, in screens, a waiting row's card is built.
+const MATCH_BUILD_AHEAD_SCREENS = 1;
+let _matchCardWatcher = null;   // builds waiting rows' cards as they near the screen
+
+/** Mark `card` as the one the review is on; it can then take the focus. */
+function _markCurrentCard(card) {
+    card.classList.add(CURRENT_CARD_CLASS);
+    card.setAttribute('aria-current', 'true');
+    card.tabIndex = -1;
+}
+
+/** A row of the expanded list whose card is not built yet: it holds the row's
+ *  place and its file name, so the page can still be searched for it. */
+function _waitingCard({ result, index }) {
+    const card = document.createElement('div');
+    card.id = `match-item-${index}`;
+    card.dataset.index = index;
+    card.className = `match-item glass-panel ${MATCH_WAITING_CLASS}`;
+    card.textContent = [(result.original || {}).filename, result.match && result.match.title].filter(Boolean).join(' — ');
+    return card;
+}
+
+/** Build the card of a waiting row where it stands; any other card is returned as it is. */
+function _buildWaitingCard(card) {
+    if (!card.classList.contains(MATCH_WAITING_CLASS) || !card.isConnected) return card;
+    const index = parseInt(card.dataset.index, 10);
+    const built = _buildMatchRow({ result: matchedResults[index], index });
+    if (_matchCardWatcher) _matchCardWatcher.unobserve(card);
+    card.replaceWith(built);
+    return built;
+}
+
+/** Watch waiting rows and build each one's card when it comes within a screen
+ *  of being seen. A list of thousands then costs what is looked at, not its length. */
+function _watchWaitingCards(cards) {
+    if (!_matchCardWatcher) {
+        _matchCardWatcher = new IntersectionObserver(entries => {
+            const near = entries.filter(entry => entry.isIntersecting).map(entry => entry.target);
+            if (!near.length) return;
+            near.forEach(_buildWaitingCard);
+            _updateMatchUI();
+            _refreshNamePreviews();
+        }, { rootMargin: `${MATCH_BUILD_AHEAD_SCREENS * 100}% 0px` });
+    }
+    cards.forEach(card => _matchCardWatcher.observe(card));
+}
+
+/** Draw `items` as cards up to the list's cap. The rest wait behind "Show all",
+ *  which says how many there are; once asked for, each is listed at once and
+ *  its card built when it nears the screen. */
+function _drawMatchCards(items) {
+    const host = document.getElementById(MATCH_ROWS_ID);
+    const listed = host.querySelectorAll(':scope > .match-item').length;
+    const built = host.querySelectorAll(`:scope > .match-item:not(.${MATCH_WAITING_CLASS})`).length;
+    const room = Math.max(0, MATCH_RENDER_CAP - built);
+    const cards = document.createDocumentFragment();
+    items.slice(0, room).forEach(item => cards.appendChild(_buildMatchRow(item)));
+    const rest = items.slice(room);
+    document.getElementById(MATCH_SHOW_ALL_ID)?.remove();
+    if (_matchListExpanded) {
+        const waiting = rest.map(_waitingCard);
+        cards.append(...waiting);
+        host.appendChild(cards);
+        _watchWaitingCards(waiting);
+        return;
+    }
+    host.appendChild(cards);
+    const hidden = _listedMatches().length - listed - Math.min(room, items.length);
+    if (hidden <= 0) return;
+    const more = document.createElement('button');
+    more.id = MATCH_SHOW_ALL_ID;
+    more.className = 'glass-btn show-all-btn';
+    more.textContent = t('scan.show_all', { count: hidden });
+    more.addEventListener('click', () => {
+        _matchListExpanded = true;   // later redraws keep it expanded
+        const shown = host.querySelectorAll(':scope > .match-item').length;
+        _drawMatchCards(_listedMatches().slice(shown));
+        _updateMatchUI();
+        updateTemplatePreview();
+    });
+    host.appendChild(more);
+}
+
+/** New results can be added below the cards already drawn only when the list
+ *  shows every row in arrival order and already has its header and filter bar. */
+function _canAppendMatchCards(alreadyListed) {
+    const hasCards = document.getElementById(MATCH_ROWS_ID) !== null && alreadyListed > 0;
+    const hadMatches = matchedResults.slice(0, alreadyListed).some(result => result.match);
+    return hasCards && hadMatches && matchFilter === 'all' && !resultsContainer.querySelector(MATCH_ZERO_PANEL);
+}
+
+/** Results that arrived during a run: their cards go below the ones already
+ *  there, which keep their focus, scroll position and open alternatives. */
+function _appendMatchCards(alreadyListed) {
+    markReviewChanged();
+    _paintMatchHeader();
+    _drawMatchCards(matchedResults.slice(alreadyListed).map((result, offset) => ({ result, index: alreadyListed + offset })));
+    _updateMatchUI();
+    updateTemplatePreview();
+}
+
+/** One row changed: redraw its card where it stands. Falls back to the whole
+ *  list when the card is not drawn or the change moves it out of the filter. */
+function _redrawCard(index) {
+    const card = document.getElementById(`match-item-${index}`);
+    const result = matchedResults[index];
+    const staysListed = Boolean(result) && (matchFilter === 'all' || _matchCategory(result) === matchFilter);
+    if (!card || !staysListed || resultsContainer.querySelector(MATCH_ZERO_PANEL)) {
+        displayMatches(false);
+        return;
+    }
+    markReviewChanged();
+    const focus = _resultsFocusKey();
+    const redrawn = _buildMatchRow({ result, index });
+    // Still the card the review is on, if it was.
+    if (card.classList.contains(CURRENT_CARD_CLASS)) _markCurrentCard(redrawn);
+    if (_matchCardWatcher) _matchCardWatcher.unobserve(card);
+    card.replaceWith(redrawn);
+    _paintMatchHeader();
+    _updateMatchUI();
+    _restoreResultsFocus(focus);
+    updateTemplatePreview();
+}
+
+function displayMatches(resetSelection = true) {
+    markReviewChanged();
+    if (_matchCardWatcher) _matchCardWatcher.disconnect();   // the rows it watched are about to go
+    // A full render (new results) selects the settled matches and shows the
+    // unfiltered list; filter/select re-renders pass false to preserve both.
+    if (resetSelection) {
+        selectedMatchIndices = new Set(
+            matchedResults.map((r, i) => _startsSelected(r) ? i : null).filter(i => i !== null)
+        );
+        matchFilter = 'all';
+    }
+    const matchedCount = matchedResults.filter(m => m.match).length;
+
+    // Header panel (small) redrawn on its own; rows are cloned from <template>
+    // and drawn with windowing below.
+    const header = document.createElement('div');
+    header.id = MATCH_HEADER_ID;
+    header.className = 'glass-panel match-header-panel';
+    resultsContainer.replaceChildren(header);
+    _paintMatchHeader();
 
     // Zero-result guidance: a single top-level explanation instead of a wall of
     // red "no match" rows.
@@ -1261,10 +1544,7 @@ function displayMatches(resetSelection = true) {
     }
 
     // Apply the active filter (selection is unaffected — only what's shown).
-    let items = matchedResults.map((result, index) => ({ result, index }));
-    if (matchFilter !== 'all') {
-        items = items.filter(it => _matchCategory(it.result) === matchFilter);
-    }
+    const items = _listedMatches();
 
     // Empty filtered view (e.g. "Needs review" with nothing to review).
     if (matchedCount > 0 && items.length === 0) {
@@ -1274,14 +1554,10 @@ function displayMatches(resetSelection = true) {
             }</div>`);
     }
 
-    // Windowed rows from the <template> clone.
     const rowsHost = document.createElement('div');
+    rowsHost.id = MATCH_ROWS_ID;
     resultsContainer.appendChild(rowsHost);
-    const cap = _matchListExpanded ? items.length : MATCH_RENDER_CAP;
-    _renderWindowed(rowsHost, items, _buildMatchRow, cap, () => {
-        _matchListExpanded = true;   // later redraws keep it expanded
-        _updateMatchUI();
-    });
+    _drawMatchCards(items);
 
     _updateMatchUI();
     updateTemplatePreview();   // matched data available — preview is now most accurate
@@ -1300,7 +1576,10 @@ function selectHighConfidence() {
             .map((r, i) => (_awaitsRename(r) && _matchCategory(r) === 'high') ? i : null)
             .filter(i => i !== null)
     );
-    displayMatches(false);   // re-render so checkbox states reflect the new set
+    resultsContainer.querySelectorAll('.match-cb[data-index]:not([disabled])').forEach(box => {
+        box.checked = selectedMatchIndices.has(parseInt(box.dataset.index, 10));
+    });
+    _updateMatchUI();
     showToast(t('match.selected_high', { n: selectedMatchIndices.size }), '', 'info');
 }
 
@@ -1318,8 +1597,14 @@ function toggleSelectAllMatches(checked) {
 }
 
 function toggleMatchFile(index, checked) {
-    if (checked) selectedMatchIndices.add(index);
-    else         selectedMatchIndices.delete(index);
+    if (!checked) {
+        selectedMatchIndices.delete(index);
+        _updateMatchUI();
+        return;
+    }
+    // Ticking one row by hand is the decision an open suggestion waits for.
+    matchedResults[index].approved = true;
+    selectedMatchIndices.add(index);
     _updateMatchUI();
 }
 
@@ -1329,6 +1614,13 @@ function _updateMatchUI() {
     const countEl     = document.getElementById('match-sel-count');
     const selectAll   = document.getElementById('select-all-matches');
     if (countEl)   countEl.textContent    = sel;
+    const uncertain = [...selectedMatchIndices]
+        .filter(i => matchedResults[i] && _matchCategory(matchedResults[i]) === 'review').length;
+    const uncertainEl = document.getElementById('match-uncertain-count');
+    if (uncertainEl) {
+        uncertainEl.textContent = t('match.uncertain_included', { n: uncertain });
+        uncertainEl.hidden = uncertain === 0;
+    }
     if (selectAll) {
         selectAll.checked       = sel === matchedTotal;
         selectAll.indeterminate = sel > 0 && sel < matchedTotal;

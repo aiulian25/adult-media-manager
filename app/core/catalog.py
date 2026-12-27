@@ -297,6 +297,48 @@ class Catalog:
         except Exception as e:
             print(f"WARNING: catalog upsert_scanned failed: {e}")
 
+    def save_phash(self, path: str, generation: dict, phash: str, algorithm: str,
+                   oshash: Optional[str] = None) -> bool:
+        """Keep a pHash computed outside a scan, for this exact version of the file.
+
+        A decode is the most expensive thing a match does, and what it produces
+        is a fact about the file, not about what a provider answered: it is
+        kept whether the lookup found a scene, found none or failed. The row is
+        written only if it still describes ``generation``, checked in the same
+        statement, so a hash never lands on a version it was not made from. A
+        file not scanned yet gets a row holding just this; the next scan of the
+        same version keeps the hash. The match columns are never touched.
+
+        Returns whether the hash was stored.
+        """
+        if not self._conn or not path or not phash:
+            return False
+        try:
+            with self._lock:
+                stored = self._conn.execute(
+                    """
+                    INSERT INTO files
+                        (path, oshash, phash, phash_algorithm, size, modified_ns,
+                         inode, device, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(path) DO UPDATE SET
+                        phash=excluded.phash,
+                        phash_algorithm=excluded.phash_algorithm,
+                        updated_at=excluded.updated_at
+                    WHERE files.size IS excluded.size
+                      AND files.modified_ns IS excluded.modified_ns
+                      AND files.inode IS excluded.inode
+                      AND files.device IS excluded.device
+                    """,
+                    (path, oshash, phash, algorithm,
+                     *(generation[field] for field in _GENERATION_FIELDS), time.time()),
+                ).rowcount > 0
+                self._conn.commit()
+                return stored
+        except Exception as e:
+            print(f"WARNING: catalog save_phash failed: {e}")
+            return False
+
     def get_phash(self, path: str, generation: dict, algorithm: str) -> Optional[str]:
         """The stored pHash for ``path``, only if it was made by ``algorithm`` from
         this exact version of the file (F3 match-time reuse, F12)."""
@@ -367,18 +409,19 @@ class Catalog:
             print(f"WARNING: catalog get_states failed: {e}")
         return out
 
-    def get_durations(self, paths: list[str]) -> dict[str, dict]:
-        """Return ``{path: {duration, oshash, size, modified_ns, inode, device}}``
-        for paths whose duration is known.
+    def get_scanned(self, paths: list[str]) -> dict[str, dict]:
+        """Return ``{path: {duration, phash, phash_algorithm, oshash, size,
+        modified_ns, inode, device, organized, content_changed}}`` for the paths
+        this catalog holds: what earlier work already measured and decided, read
+        once for a whole scan.
 
-        Lets a rescan skip the per-file ffprobe when the file's byte size is
-        unchanged — the probe is the single most expensive step in a scan
-        (~40 ms/file, up to its 8 s timeout on a sleeping mount) and it re-asks
-        a question this table already answered.
+        Lets a rescan skip the per-file ffprobe and the pHash decode for a file
+        that has not changed — the two most expensive steps in a scan, each
+        re-asking a question this table already answered.
 
-        The caller reuses a duration only for the same version of the file (F12):
-        a replacement can keep the size. Rows with a NULL duration are omitted, so
-        a library scanned with AMM_SCAN_PROBE_DURATION=0 simply yields no hits.
+        The caller reuses a value only for the same version of the file (F12): a
+        replacement can keep the size. ``duration`` and ``phash`` are None where
+        nothing measured them (AMM_SCAN_PROBE_DURATION=0, no decode yet).
         """
         if not self._conn or not paths:
             return {}
@@ -390,14 +433,15 @@ class Catalog:
                     chunk = paths[i : i + 500]
                     q = ",".join("?" for _ in chunk)
                     cur = self._conn.execute(
-                        f"""SELECT path, duration, oshash, size, modified_ns, inode, device
-                            FROM files WHERE path IN ({q}) AND duration IS NOT NULL""",
+                        f"""SELECT path, duration, phash, phash_algorithm, oshash, size,
+                                   modified_ns, inode, device, organized, content_changed
+                            FROM files WHERE path IN ({q})""",
                         chunk,
                     )
                     for r in cur.fetchall():
                         out[r["path"]] = {key: r[key] for key in r.keys() if key != "path"}
         except Exception as e:
-            print(f"WARNING: catalog get_durations failed: {e}")
+            print(f"WARNING: catalog get_scanned failed: {e}")
         return out
 
     # ── match-time updates ──────────────────────────────────────────────────

@@ -10,71 +10,88 @@ const INTERRUPTED_TOAST_MS = 20000;
 // Applied at script load (before first paint) to avoid a layout flash.
 if (window.electronAPI?.isElectron) document.documentElement.classList.add('is-native');
 
-// ─── Access token prompt ──────────────────────────────────────────────────────
-// When the server has AMM_API_TOKEN set, the first API call gets 401. Ask once,
-// exchange the token for an HttpOnly cookie (page code never keeps it), then retry
-// whatever was refused, including everything that arrived while the prompt was up.
+// ─── Sign-in ──────────────────────────────────────────────────────────────────
+// A server reached from another machine answers 401 until this browser has signed
+// in. The sign-in screen covers the app, exchanges the password for an HttpOnly
+// cookie (page code never keeps either), then retries whatever was refused,
+// including everything that arrived while the screen was up.
 const _API_PREFIX = '/api/';
 const _SESSION_ROUTE = '/api/session';
+const _PASSWORD_ROUTE = '/api/password';
 const _HTTP_UNAUTHORIZED = 401;
 const _HTTP_TOO_MANY_REQUESTS = 429;
+const _HTTP_WRONG_PASSWORD = 403;
+const SIGN_IN_WITH_PASSWORD = 'password';
+const SIGN_IN_WITH_TOKEN = 'token';
+const UNENCRYPTED_PROTOCOL = 'http:';
+// Names for this machine itself: what is typed never leaves it.
+const THIS_MACHINE_HOSTS = ['localhost', '127.0.0.1', '[::1]'];
+const JSON_HEADERS = { 'Content-Type': 'application/json' };
 const _serverFetch = window.fetch.bind(window);
-let _pendingAccessPrompt = null;
+let _pendingSignIn = null;
 
-function _askForAccessToken() {
-    if (_pendingAccessPrompt) return _pendingAccessPrompt;
-    _pendingAccessPrompt = new Promise((resolve) => {
-        const dialog = document.createElement('dialog');
-        dialog.className = 'access-dialog glass-panel';
-        const form = document.createElement('form');
-        const title = document.createElement('h3');
-        title.textContent = t('auth.title');
-        const hint = document.createElement('p');
-        hint.textContent = t('auth.hint');
-        const input = document.createElement('input');
-        input.type = 'password';
-        input.className = 'glass-input';
-        input.autocomplete = 'current-password';
-        input.required = true;
-        const error = document.createElement('p');
-        error.className = 'access-error';
-        error.setAttribute('role', 'alert');
-        const submit = document.createElement('button');
-        submit.type = 'submit';
-        submit.className = 'btn btn-primary';
-        submit.textContent = t('auth.submit');
-        form.append(title, hint, input, error, submit);
-        dialog.append(form);
-        // The app is unusable until this is answered, so Esc must not dismiss it.
-        dialog.addEventListener('cancel', (event) => event.preventDefault());
-        form.addEventListener('submit', async (event) => {
+/** What the server asks a browser for: a password, a token, or nothing (null). */
+async function _signInRequirements() {
+    const response = await _serverFetch(_SESSION_ROUTE).catch(() => null);
+    return response && response.ok ? response.json() : { sign_in: null };
+}
+
+/** Whether what is typed into this page crosses a network unencrypted. */
+function _signInCanBeRead(address) {
+    const overTheNetwork = !THIS_MACHINE_HOSTS.includes(address.hostname) && !address.hostname.endsWith('.localhost');
+    return address.protocol === UNENCRYPTED_PROTOCOL && overTheNetwork;
+}
+
+/** A server set up with only AMM_API_TOKEN asks for that instead of a password. */
+async function _wordSignInScreen() {
+    const { sign_in: mode } = await _signInRequirements();
+    await _i18nReady;
+    const asksForToken = mode === SIGN_IN_WITH_TOKEN;
+    document.getElementById('login-lead').textContent = t(asksForToken ? 'auth.token_lead' : 'auth.lead');
+    document.getElementById('login-label').textContent = t(asksForToken ? 'auth.token' : 'auth.password');
+    document.getElementById('login-help').hidden = asksForToken;
+    document.getElementById('login-insecure').hidden = !_signInCanBeRead(window.location);
+}
+
+function _askToSignIn() {
+    if (_pendingSignIn) return _pendingSignIn;
+    _pendingSignIn = new Promise((resolve) => {
+        const screen = document.getElementById('login-screen');
+        const form = document.getElementById('login-form');
+        const field = document.getElementById('login-secret');
+        const submit = document.getElementById('login-submit');
+        const error = document.getElementById('login-error');
+
+        async function signIn(event) {
             event.preventDefault();
             submit.disabled = true;
             error.textContent = '';
-            try {
-                const response = await _serverFetch(_SESSION_ROUTE, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ token: input.value }),
-                });
-                if (response.ok) {
-                    dialog.close();
-                    dialog.remove();
-                    _pendingAccessPrompt = null;
-                    resolve();
-                    return;
-                }
-                error.textContent = t(response.status === _HTTP_TOO_MANY_REQUESTS ? 'auth.wait' : 'auth.wrong');
-            } catch (failure) {
-                error.textContent = failure.message;
-            }
+            const keep = document.getElementById('login-keep').checked;
+            const response = await _serverFetch(_SESSION_ROUTE, {
+                method: 'POST',
+                headers: JSON_HEADERS,
+                body: JSON.stringify({ password: field.value, token: field.value, keep }),
+            }).catch(() => null);
             submit.disabled = false;
-            input.select();
-        });
-        document.body.append(dialog);
-        dialog.showModal();
+            if (!response || !response.ok) {
+                const tooMany = response && response.status === _HTTP_TOO_MANY_REQUESTS;
+                error.textContent = t(tooMany ? 'auth.wait' : 'auth.wrong');
+                field.select();
+                return;
+            }
+            form.removeEventListener('submit', signIn);
+            field.value = '';
+            screen.hidden = true;
+            _pendingSignIn = null;
+            resolve();
+        }
+
+        form.addEventListener('submit', signIn);
+        _wordSignInScreen();
+        screen.hidden = false;
+        field.focus();
     });
-    return _pendingAccessPrompt;
+    return _pendingSignIn;
 }
 
 window.fetch = async (input, init) => {
@@ -82,9 +99,65 @@ window.fetch = async (input, init) => {
     const isProtectedCall = typeof input === 'string'
         && input.startsWith(_API_PREFIX) && input !== _SESSION_ROUTE;
     if (response.status !== _HTTP_UNAUTHORIZED || !isProtectedCall) return response;
-    await _askForAccessToken();
+    await _askToSignIn();
     return _serverFetch(input, init);
 };
+
+// ─── Settings → Access password ──────────────────────────────────────────────
+function _sayAboutAccess(text, state) {
+    const message = document.getElementById('access-message');
+    message.textContent = text;
+    message.classList.toggle('is-error', state === 'error');
+    message.classList.toggle('is-done', state === 'done');
+}
+
+async function _whyPasswordRefused(response, minLength) {
+    if (response.status === _HTTP_WRONG_PASSWORD) return t('access.wrong_current');
+    if (response.status === _HTTP_TOO_MANY_REQUESTS) return t('auth.wait');
+    const body = await response.json().catch(() => ({}));
+    const missing = (body.detail && body.detail.missing) || [];
+    const needs = missing.map(code => t('access.needs_' + code, { min: minLength })).join(', ');
+    return t('access.needs', { missing: needs });
+}
+
+async function _changeAccessPassword(minLength) {
+    const [current, next, repeat] = ['access-current', 'access-new', 'access-repeat']
+        .map(id => document.getElementById(id));
+    if (next.value !== repeat.value) {
+        _sayAboutAccess(t('access.mismatch'), 'error');
+        return;
+    }
+    const response = await fetch(_PASSWORD_ROUTE, {
+        method: 'POST',
+        headers: JSON_HEADERS,
+        body: JSON.stringify({ current: current.value, new: next.value }),
+    });
+    if (!response.ok) {
+        _sayAboutAccess(await _whyPasswordRefused(response, minLength), 'error');
+        return;
+    }
+    [current, next, repeat].forEach(field => { field.value = ''; });
+    _sayAboutAccess(t('access.changed'), 'done');
+}
+
+async function _signOut() {
+    await _serverFetch(_SESSION_ROUTE, { method: 'DELETE' });
+    window.location.reload();
+}
+
+/** The section shows only where a browser signs in at all; the password fields
+ *  only where it is the app's password that it signs in with. */
+async function _setUpAccessSettings() {
+    const { sign_in: mode, password_min_length: minLength } = await _signInRequirements();
+    if (!mode) return;
+    const usesPassword = mode === SIGN_IN_WITH_PASSWORD;
+    document.getElementById('access-section').hidden = false;
+    document.getElementById('access-fields').hidden = !usesPassword;
+    document.getElementById('access-change').hidden = !usesPassword;
+    document.getElementById('access-hint').textContent = usesPassword ? t('access.hint', { min: minLength }) : '';
+    document.getElementById('access-change').addEventListener('click', () => _changeAccessPassword(minLength));
+    document.getElementById('access-sign-out').addEventListener('click', _signOut);
+}
 
 // ─── Custom confirm modal (replaces blocking window.confirm) ─────────────────
 function showConfirmModal(message, onConfirm) {
@@ -219,6 +292,21 @@ let browseSelectionMode = 'folder';  // 'folder' or 'files'
 let selectedFiles = [];
 let selectedScannedIndices = new Set();   // indices into scannedFiles
 let selectedMatchIndices   = new Set();   // indices into matchedResults
+
+// Counts everything that can change the review on screen, so the autosave can
+// tell an untouched review from a changed one without serializing it. Bumped by
+// any input from the reader and by every redraw of the results; a change that
+// reaches the screen neither way must call markReviewChanged() itself.
+let reviewEdits = 0;
+let reviewEditedAt = 0;   // when the last of them happened, so a save can wait for a pause
+const REVIEW_INPUT_EVENTS = ['click', 'change', 'input', 'keydown', 'drop'];
+
+function markReviewChanged() {
+    reviewEdits++;
+    reviewEditedAt = Date.now();
+}
+
+REVIEW_INPUT_EVENTS.forEach(type => document.addEventListener(type, markReviewChanged, true));
 
 // Elements
 const scanPath = document.getElementById('scan-path');
@@ -387,6 +475,18 @@ function _unknownTemplateVars(tpl) {
     const found = [...String(tpl).matchAll(/\{(\w+)\}/g)].map(m => m[1]);
     // De-dupe while preserving first-seen order.
     return [...new Set(found)].filter(name => !_validTemplateVars.has(name));
+}
+
+/** The second-source switch as the server holds it, and what it has cost and
+ *  gained so far; the counts stay hidden until it has been asked something. */
+function _showSecondSourceSetting(settings) {
+    const box = document.getElementById('settings-second-source');
+    if (box) box.checked = settings.second_source === true;
+    const counts = settings.second_source_counts || {};
+    const line = document.getElementById('settings-second-source-counts');
+    if (!line) return;
+    line.textContent = t('settings.second_source_counts', counts);
+    line.hidden = !counts.asked;
 }
 
 /** Current {performers} cap from the toolbar select (F9). 0 = "All". */
@@ -687,6 +787,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     await loadI18n();
     applyI18nToDOM();
     reconcilePrefsFromServer();   // fire-and-forget; updates if server differs
+    _setUpAccessSettings();
 
     // Template preset buttons are rendered (and wired) by _renderPresetButtons
     // once /api/templates answers — see loadTemplateVars below (F13).
@@ -1028,6 +1129,7 @@ async function reconcilePrefsFromServer() {
         if (data.embed_mode) _applyEmbedMode(data.embed_mode);
         const fpCb0 = document.getElementById('settings-contribute-fp');
         if (fpCb0) fpCb0.checked = data.contribute_fingerprints === true;
+        _showSecondSourceSetting(data);
     } catch (_) {
         // Non-fatal — keep the cached values.
     }
@@ -1167,6 +1269,7 @@ async function openSettingsModal() {
             });
             const fpCb = document.getElementById('settings-contribute-fp');
             if (fpCb) fpCb.checked = data.contribute_fingerprints === true;
+            _showSecondSourceSetting(data);
             const clearCb = document.getElementById('settings-clear-metadata');
             if (clearCb) clearCb.checked = data.clear_metadata === true;
         }
@@ -1551,6 +1654,9 @@ async function saveSettings() {
                 // F5: explicit true/false — the server treats null as "keep".
                 contribute_fingerprints:
                     document.getElementById('settings-contribute-fp')?.checked === true,
+                // Explicit true/false, for the same reason.
+                second_source:
+                    document.getElementById('settings-second-source')?.checked === true,
             }),
         });
 

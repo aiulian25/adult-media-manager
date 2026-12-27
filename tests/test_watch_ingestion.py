@@ -116,6 +116,7 @@ class IdentityTest(Folder):
         self.poll(0)
         self.poll(STABLE)
         self.store.claim([str(video)], STABLE)
+        video.unlink()
         video.write_bytes(b"new version")
         self.poll(STABLE * 2)
         self.assertEqual(self.inbox(), [])
@@ -156,11 +157,194 @@ class UnavailableTest(Folder):
         self.assertEqual(self.poll(STABLE * 2, max_files=1), STATUS_TRUNCATED)
         self.assertEqual(sorted(self.inbox()), ["a.mp4", "b.mp4"])
 
+    def test_a_folder_bigger_than_one_poll_is_seen_a_slice_at_a_time(self):
+        nested = self.root / "later"
+        nested.mkdir()
+        for name in ("c.mp4", "d.mp4", "e.mp4"):
+            (nested / name).write_bytes(b"later")
+        at = STABLE * 2
+        for _poll in range(3):
+            at += 1
+            self.assertEqual(self.poll(at, max_files=2), STATUS_TRUNCATED)
+        for _poll in range(3):
+            at += STABLE
+            self.poll(at, max_files=2)
+        self.assertEqual(sorted(self.inbox()), ["a.mp4", "b.mp4", "c.mp4", "d.mp4", "e.mp4"],
+                         "the files past the cap reach the inbox too")
+
+    def test_a_slice_never_decides_that_a_file_is_gone(self):
+        for name in ("c.mp4", "d.mp4"):
+            (self.root / name).write_bytes(b"later")
+        at = STABLE * 2
+        for _poll in range(6):
+            at += STABLE
+            self.poll(at, max_files=2)
+        self.assertEqual(sorted(self.inbox()), ["a.mp4", "b.mp4", "c.mp4", "d.mp4"])
+
+    def test_a_folder_that_fits_again_is_watched_whole_again(self):
+        self.assertEqual(self.poll(STABLE * 2, max_files=1), STATUS_TRUNCATED)
+        (self.root / "a.mp4").unlink()
+        self.assertEqual(self.poll(STABLE * 3, max_files=1), STATUS_TRUNCATED, "the rest of the round")
+        self.assertEqual(self.poll(STABLE * 4), STATUS_WATCHING)
+        self.assertEqual(self.inbox(), ["b.mp4"], "and a whole walk can tell that a file is gone")
+
     def test_a_paused_folder_is_left_alone(self):
         self.store.set_paused(str(self.root), True)
         (self.root / "a.mp4").unlink()
         self.assertEqual(self.poll(STABLE * 2), STATUS_PAUSED)
         self.assertEqual(sorted(self.inbox()), ["a.mp4", "b.mp4"])
+
+
+class SubfolderMemoryTest(Folder):
+    """A subfolder nothing has happened in is not looked at file by file again."""
+
+    def setUp(self):
+        super().setUp()
+        self.looked_at: list[str] = []
+        real_version = watchers._file_version
+
+        def counted(path):
+            self.looked_at.append(path.name)
+            return real_version(path)
+
+        patcher = mock.patch.object(watchers, "_file_version", counted)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.old = self.root / "old"
+        self.old.mkdir()
+        for name in ("a.mp4", "b.mp4"):
+            (self.old / name).write_bytes(name.encode())
+        self.at = 0
+        self.poll_on()
+        self.poll_on()
+        self.store.claim([str(self.old / "a.mp4"), str(self.old / "b.mp4")], self.at)
+
+    def poll_on(self, max_files: int = 1000) -> list[str]:
+        """One more poll, a stable period later; the files it looked at."""
+        self.at += STABLE
+        self.looked_at.clear()
+        self.status = self.poll(self.at, max_files=max_files)
+        return sorted(self.looked_at)
+
+    def rewrite_in_place(self, path: Path, content: bytes) -> None:
+        folder_times = path.parent.stat()
+        with path.open("r+b") as stream:
+            stream.write(content)
+        self.assertEqual(path.parent.stat().st_mtime_ns, folder_times.st_mtime_ns, "the folder itself did not change")
+
+    def test_reviewed_files_in_a_quiet_subfolder_are_not_looked_at(self):
+        self.assertEqual(self.poll_on(), [])
+        self.assertEqual(self.poll_on(), [])
+
+    def test_only_the_subfolder_that_changed_is_looked_at(self):
+        new = self.root / "new"
+        new.mkdir()
+        (new / "c.mp4").write_bytes(b"c")
+        self.assertEqual(self.poll_on(), ["c.mp4"])
+        self.poll_on()
+        self.assertEqual(self.inbox(), ["c.mp4"])
+
+    def test_a_file_added_to_a_quiet_subfolder_is_seen_at_once(self):
+        (self.old / "c.mp4").write_bytes(b"c")
+        self.assertEqual(self.poll_on(), ["a.mp4", "b.mp4", "c.mp4"])
+        self.poll_on()
+        self.assertEqual(self.inbox(), ["c.mp4"])
+
+    def test_a_file_replaced_under_the_same_name_is_seen_at_once(self):
+        self.replace(self.old / "a.mp4", b"a new version")
+        self.assertIn("a.mp4", self.poll_on())
+        self.poll_on()
+        self.assertEqual(self.inbox(), ["a.mp4"])
+
+    def test_a_removed_file_is_forgotten(self):
+        (self.old / "c.mp4").write_bytes(b"c")
+        self.poll_on()
+        self.poll_on()
+        (self.old / "c.mp4").unlink()
+        self.poll_on()
+        self.assertEqual(self.inbox(), [])
+
+    def test_a_file_still_arriving_is_looked_at_on_every_poll(self):
+        growing = self.root / "new" / "c.mp4"
+        growing.parent.mkdir()
+        growing.write_bytes(b"c")
+        for _poll in range(4):
+            self.at -= STABLE - 10
+            self.assertEqual(self.poll_on(), ["c.mp4"])
+            self.rewrite_in_place(growing, b"more")
+        self.assertEqual(self.inbox(), [], "it never held still for a whole stable period")
+
+    def test_a_file_waiting_in_the_inbox_is_looked_at_on_every_poll(self):
+        waiting = self.old / "c.mp4"
+        waiting.write_bytes(b"c")
+        self.poll_on()
+        self.poll_on()
+        self.assertEqual(self.poll_on(), ["c.mp4"], "the subfolder has settled, the inbox file is still checked")
+        self.rewrite_in_place(waiting, b"changed while waiting")
+        self.poll_on()
+        self.assertEqual(self.inbox(), [], "rewritten in place: it leaves the inbox at the next poll")
+        self.poll_on()
+        self.assertEqual(self.inbox(), ["c.mp4"])
+        self.store.claim([str(waiting)], self.at)
+        self.assertEqual(self.poll_on(), [])
+        self.assertEqual(self.inbox(), [], "and the version remembered for it is the new one")
+
+    def test_a_reviewed_file_rewritten_in_place_is_found_by_the_full_look(self):
+        self.rewrite_in_place(self.old / "a.mp4", b"z")
+        polls = 0
+        while "a.mp4" not in self.poll_on():
+            polls += 1
+            self.assertLess(polls, watchers.RECONCILE_EVERY_POLLS, "a full look comes round")
+        self.assertGreater(polls, 0, "not before the full look")
+        self.poll_on()
+        self.assertEqual(self.inbox(), ["a.mp4"])
+
+    def test_remembered_files_do_not_count_against_the_cap(self):
+        self.assertEqual(self.poll_on(max_files=1), [])
+        self.assertEqual(self.status, STATUS_WATCHING, "so a big quiet folder is walked whole")
+
+    def test_a_subfolder_cut_short_is_not_remembered(self):
+        new = self.root / "new"
+        new.mkdir()
+        for name in ("c.mp4", "d.mp4", "e.mp4"):
+            (new / name).write_bytes(b"new")
+            self.organized.add(str(new / name))
+        seen = [self.poll_on(max_files=2) for _poll in range(4)]
+        self.assertEqual(seen[:2], [["c.mp4", "d.mp4"], ["e.mp4"]])
+        self.assertEqual(seen[2:], [["c.mp4", "d.mp4"], ["e.mp4"]])
+
+    def stale_folder_times(self):
+        """From here on the subfolders report the times they have now, whatever happens in them."""
+        frozen = {str(folder): watchers._folder_signature(str(folder)) for folder in (self.root, self.old)}
+        patcher = mock.patch.object(watchers, "_folder_signature", lambda directory: frozen[directory])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def replace(self, path: Path, content: bytes) -> None:
+        replacement = self.base / "replacement.mp4"
+        replacement.write_bytes(content)
+        os.replace(replacement, path)
+
+    def test_a_new_file_is_seen_even_when_the_folder_times_are_stale(self):
+        self.stale_folder_times()
+        (self.old / "c.mp4").write_bytes(b"c")
+        self.assertEqual(self.poll_on(), ["a.mp4", "b.mp4", "c.mp4"])
+
+    def test_a_subfolder_is_trusted_only_after_holding_still_for_a_stable_period(self):
+        """A change in the same clock tick as a look leaves the folder's times as they were."""
+        (self.old / "c.mp4").write_bytes(b"c")
+        self.poll_on()
+        self.stale_folder_times()
+        step = STABLE // 6
+        for number in range(8):
+            self.replace(self.old / "a.mp4", b"version %d" % number)
+            self.at -= STABLE - step
+            self.assertIn("a.mp4", self.poll_on(), f"{(number + 1) * step} s after the folder was first looked at")
+
+    def test_a_folder_no_longer_watched_is_not_remembered(self):
+        memory = self.store.memory(str(self.root))
+        self.store.remove_root(str(self.root))
+        self.assertIsNot(self.store.memory(str(self.root)), memory)
 
 
 class ApiTest(unittest.TestCase):

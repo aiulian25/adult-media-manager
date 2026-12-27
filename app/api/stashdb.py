@@ -16,6 +16,7 @@ import json
 import struct
 import asyncio
 import subprocess
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
@@ -58,6 +59,10 @@ class StashDBScene:
     performer_credits: list[dict] = field(default_factory=list)
     # F7: fanart backdrop — the second-widest image (the widest is the poster).
     fanart_url: Optional[str] = None
+    # The fingerprints StashDB holds for this scene, [{"algorithm", "hash"}], as
+    # returned by a fingerprint lookup only. They tell which of the hashes that
+    # were sent the scene answered to; they are never copied into a match result.
+    fingerprints: list[dict] = field(default_factory=list)
 
 
 # ─── Queries ───────────────────────────────────────────────────────────────────
@@ -85,10 +90,14 @@ query SearchScene($term: String!) {{
 }}
 """
 
+# A fingerprint lookup also asks which fingerprints each scene holds: the answer
+# does not say which of the hashes sent it matched, or how near a perceptual
+# one was (stash-box matches those within a distance it configures).
 _Q_FINGERPRINTS = f"""
 query FindByFingerprints($fingerprints: [[FingerprintQueryInput!]!]!) {{
   findScenesBySceneFingerprints(fingerprints: $fingerprints) {{
     {_SCENE_FIELDS}
+    fingerprints {{ algorithm hash }}
   }}
 }}
 """
@@ -117,6 +126,17 @@ mutation SubmitFingerprint($input: FingerprintSubmission!) {
 
 # ─── OSHash (pure Python, no extra deps) ───────────────────────────────────────
 
+_OSHASH_WORD = struct.Struct("<Q")
+
+
+def _sum_of_words(data: bytes) -> int:
+    """The sum of the complete little-endian 64-bit words in ``data``; a short
+    last word (a file smaller than 64 KB whose size is not a multiple of 8) is
+    left out, as the hash defines."""
+    whole = len(data) - len(data) % _OSHASH_WORD.size
+    return sum(word for (word,) in _OSHASH_WORD.iter_unpack(data[:whole]))
+
+
 def compute_oshash(file_path: Path) -> Optional[str]:
     """
     Compute the OpenSubtitles/OSHash fingerprint of a file.
@@ -137,16 +157,12 @@ def compute_oshash(file_path: Path) -> Optional[str]:
         hash_val = file_size
         with open(file_path, "rb") as f:
             # Head chunk
-            head = f.read(min(chunk, file_size))
-            for i in range(0, len(head) - 7, 8):
-                hash_val += struct.unpack_from("<Q", head, i)[0]
+            hash_val += _sum_of_words(f.read(min(chunk, file_size)))
 
             # Tail chunk (only if file is large enough)
             if file_size > chunk:
                 f.seek(-chunk, 2)
-                tail = f.read(chunk)
-                for i in range(0, len(tail) - 7, 8):
-                    hash_val += struct.unpack_from("<Q", tail, i)[0]
+                hash_val += _sum_of_words(f.read(chunk))
 
         return format(hash_val & 0xFFFFFFFFFFFFFFFF, "016x")
     except OSError:
@@ -165,6 +181,21 @@ def compute_oshash(file_path: Path) -> Optional[str]:
 #       today's behavior, for catalogs that must stay self-consistent.
 # A deployment-layer knob (like AMM_SCAN_PHASH); identical on every target.
 _PHASH_ALGO: str = (os.getenv("AMM_PHASH_ALGO") or "sprite").strip().lower()
+
+# Trial (off by default): take the sprite's 25 screenshots with 5 FFmpeg runs
+# that each open the file at 5 seek points, instead of 25 runs. The frames are
+# the same bytes, so the hash is the same; what changes is how many times FFmpeg
+# starts. Any failure falls back to one run per frame. A file with more than one
+# video stream always takes the one-run-per-frame path, which lets FFmpeg choose
+# the stream as it always has.
+_PHASH_GROUPED: bool = os.getenv("AMM_PHASH_GROUPED", "0") == "1"
+_GROUPED_SEEKS = 5                    # seek points per FFmpeg run
+_GROUPED_TIMEOUT_SECONDS = 60         # one run of five; a single frame gets 30
+_PROBE_TIMEOUT_SECONDS = 15
+_FRAME_TIMEOUT_SECONDS = 30
+_RGB_BYTES_PER_PIXEL = 3
+_MIN_FRAME_ROWS = 2
+_VIDEO_STREAM = "video"
 
 # Match-path budget for one pHash computation: the sprite needs 25 sequential
 # ffmpeg seeks (slow on NAS mounts); the legacy single frame needs one.
@@ -416,34 +447,121 @@ def _videophash_from_tiles(frames: list[bytes], tile_w: int, tile_h: int) -> Opt
     return format(h, "x")   # stash-box wire format: lowercase hex, no padding
 
 
-def compute_videophash_sync(file_path: Path) -> Optional[str]:
-    """Stash-compatible sprite pHash (sync, scan path). None on any failure."""
+def _sprite_probe_cmd(file_path: Path) -> list[str]:
+    """Duration, and each stream's kind so a second video stream can be told."""
+    return [ffprobe_path(), *LOCAL_INPUT_ONLY, "-v", "quiet", "-print_format", "json",
+            "-show_entries", "format=duration:stream=codec_type", str(file_path)]
+
+
+def _sprite_plan(probe_output: bytes) -> tuple[float, bool]:
+    """(duration, whether the frames may be taken in groups) from the probe's answer."""
+    probed = json.loads(probe_output or b"{}")
+    duration = float(probed.get("format", {}).get("duration", 0))
+    video_streams = sum(stream.get("codec_type") == _VIDEO_STREAM for stream in probed.get("streams", []))
+    return duration, _PHASH_GROUPED and video_streams == 1
+
+
+def _grouped_frames_cmd(file_path: Path, seeks: list[float], outputs: list[Path]) -> list[str]:
+    """One FFmpeg run for several screenshots: the file opened once per seek
+    point, each mapped to its own raw frame, with the very options one
+    screenshot gets (see _sprite_frame_cmd), so each frame is the same bytes."""
+    # The allowlist is an option of one input, so every input repeats it.
+    command = [ffmpeg_path(), *LOCAL_INPUT_ONLY, "-v", "error"]
+    for seek in seeks:
+        command += [*LOCAL_INPUT_ONLY, "-ss", str(seek), "-i", str(file_path)]
+    for index, output in enumerate(outputs):
+        command += ["-map", f"{index}:v:0", "-vframes", "1",
+                    "-vf", f"scale={_SPRITE_SCREENSHOT_WIDTH}:-2",
+                    "-f", "rawvideo", "-pix_fmt", "rgb24", str(output)]
+    return command
+
+
+def _seek_groups(seeks: list[float]) -> list[list[float]]:
+    return [seeks[start:start + _GROUPED_SEEKS] for start in range(0, len(seeks), _GROUPED_SEEKS)]
+
+
+def _frame_files(folder: str, taken: int, count: int) -> list[Path]:
+    """A file of its own for each of the next ``count`` frames: FFmpeg will not
+    write over one that exists."""
+    return [Path(folder) / f"{taken + index}.rgb" for index in range(count)]
+
+
+def _tile_height(frames: list[bytes]) -> int:
+    """The screenshots' height, or 0 when they are not 25 whole frames of one size."""
+    row_bytes = _SPRITE_SCREENSHOT_WIDTH * _RGB_BYTES_PER_PIXEL
+    sizes = {len(frame) for frame in frames}
+    if len(frames) != _SPRITE_CHUNKS or len(sizes) != 1:
+        return 0
+    size = sizes.pop()
+    return size // row_bytes if size >= row_bytes * _MIN_FRAME_ROWS and size % row_bytes == 0 else 0
+
+
+def _sprite_frames_grouped_sync(file_path: Path, seeks: list[float]) -> Optional[list[bytes]]:
+    """Every screenshot, five per FFmpeg run; None when any run fails.
+
+    A run that takes too long is not a failure to work around: it raises, and the
+    hash is given up. The file is slow to read, and 25 runs more would only wait
+    on it 25 times.
+    """
+    frames: list[bytes] = []
     try:
-        probe = subprocess.run(
-            [ffprobe_path(), *LOCAL_INPUT_ONLY, "-v", "quiet", "-print_format", "json",
-             "-show_entries", "format=duration", str(file_path)],
-            capture_output=True, timeout=15,
-        )
-        if probe.returncode != 0:
+        with tempfile.TemporaryDirectory(prefix="amm-sprite-") as folder:
+            for group in _seek_groups(seeks):
+                outputs = _frame_files(folder, len(frames), len(group))
+                run = subprocess.run(_grouped_frames_cmd(file_path, group, outputs),
+                                     capture_output=True, timeout=_GROUPED_TIMEOUT_SECONDS)
+                if run.returncode != 0:
+                    return None
+                frames += [output.read_bytes() for output in outputs]
+    except OSError:
+        return None
+    return frames
+
+
+def _sprite_frames_sync(file_path: Path, seeks: list[float]) -> Optional[list[bytes]]:
+    """Every screenshot, one FFmpeg run each; None when any run fails."""
+    frames: list[bytes] = []
+    for seek in seeks:
+        ff = subprocess.run(_sprite_frame_cmd(file_path, seek),
+                            capture_output=True, timeout=_FRAME_TIMEOUT_SECONDS)
+        if ff.returncode != 0:
             return None
-        duration = float(json.loads(probe.stdout or b"{}")
-                         .get("format", {}).get("duration", 0))
+        frames.append(ff.stdout)
+    return frames
+
+
+def _needs_probe(duration: Optional[float]) -> bool:
+    """Whether the file has to be probed before its frames are taken. A duration
+    already measured for it is enough, unless the frames are to be taken in
+    groups: that also needs to know how many video streams the file has."""
+    return _PHASH_GROUPED or not duration or duration <= 0
+
+
+def compute_videophash_sync(file_path: Path, duration: Optional[float] = None) -> Optional[str]:
+    """Stash-compatible sprite pHash (sync, scan path). None on any failure.
+
+    ``duration``: the file's duration as ffprobe reports it, when the caller
+    already holds it for this version of the file. It is the number this
+    function would read itself, so the sample times, the frames and the hash are
+    the same; only the probe is saved.
+    """
+    try:
+        in_groups = False
+        if _needs_probe(duration):
+            probe = subprocess.run(_sprite_probe_cmd(file_path), capture_output=True,
+                                   timeout=_PROBE_TIMEOUT_SECONDS)
+            if probe.returncode != 0:
+                return None
+            duration, in_groups = _sprite_plan(probe.stdout)
         if duration <= 0:
             return None
-
-        frames: list[bytes] = []
-        tile_w = _SPRITE_SCREENSHOT_WIDTH
-        tile_h = 0
-        for seek in _videophash_timestamps(duration):
-            ff = subprocess.run(_sprite_frame_cmd(file_path, seek),
-                                capture_output=True, timeout=30)
-            raw = ff.stdout
-            if ff.returncode != 0 or len(raw) < tile_w * 2 * 3:
-                return None
-            if tile_h == 0:
-                tile_h = len(raw) // (tile_w * 3)
-            frames.append(raw)
-        return _videophash_from_tiles(frames, tile_w, tile_h)
+        seeks = _videophash_timestamps(duration)
+        frames = _sprite_frames_grouped_sync(file_path, seeks) if in_groups else None
+        if frames is None or not _tile_height(frames):
+            frames = _sprite_frames_sync(file_path, seeks)
+        if frames is None or not _tile_height(frames):
+            return None
+        return _videophash_from_tiles(frames, _SPRITE_SCREENSHOT_WIDTH, _tile_height(frames))
     except Exception:
         return None
 
@@ -459,59 +577,91 @@ async def _communicate_or_kill(process, timeout_seconds: float):
         raise
 
 
-async def compute_videophash(file_path: Path) -> Optional[str]:
-    """Stash-compatible sprite pHash (async, match path). None on any failure."""
+async def _sprite_frames_grouped(file_path: Path, seeks: list[float]) -> Optional[list[bytes]]:
+    """Every screenshot, five per FFmpeg run; None when any run fails. A run that
+    takes too long raises, as in :func:`_sprite_frames_grouped_sync`."""
+    frames: list[bytes] = []
     try:
-        probe = await child_processes.spawn(
-            ffprobe_path(), *LOCAL_INPUT_ONLY, "-v", "quiet", "-print_format", "json",
-            "-show_entries", "format=duration", str(file_path),
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        with tempfile.TemporaryDirectory(prefix="amm-sprite-") as folder:
+            for group in _seek_groups(seeks):
+                outputs = _frame_files(folder, len(frames), len(group))
+                ff = await child_processes.spawn(
+                    *_grouped_frames_cmd(file_path, group, outputs),
+                    stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+                await _communicate_or_kill(ff, _GROUPED_TIMEOUT_SECONDS)
+                if ff.returncode != 0:
+                    return None
+                frames += await asyncio.to_thread(lambda: [output.read_bytes() for output in outputs])
+    except TimeoutError:
+        # Also an OSError, so it has to be let through before the next clause.
+        raise
+    except OSError:
+        return None
+    return frames
+
+
+async def _sprite_frames(file_path: Path, seeks: list[float]) -> Optional[list[bytes]]:
+    """Every screenshot, one FFmpeg run each; None when any run fails."""
+    frames: list[bytes] = []
+    for seek in seeks:
+        ff = await child_processes.spawn(
+            *_sprite_frame_cmd(file_path, seek),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
         )
-        probe_out, _ = await _communicate_or_kill(probe, 15)
-        if probe.returncode != 0:
+        raw, _ = await _communicate_or_kill(ff, _FRAME_TIMEOUT_SECONDS)
+        if ff.returncode != 0:
             return None
-        duration = float(json.loads(probe_out or b"{}")
-                         .get("format", {}).get("duration", 0))
+        frames.append(raw)
+    return frames
+
+
+async def compute_videophash(file_path: Path, duration: Optional[float] = None) -> Optional[str]:
+    """Stash-compatible sprite pHash (async, match path). None on any failure.
+    ``duration``: see :func:`compute_videophash_sync`."""
+    try:
+        in_groups = False
+        if _needs_probe(duration):
+            probe = await child_processes.spawn(
+                *_sprite_probe_cmd(file_path),
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+            )
+            probe_out, _ = await _communicate_or_kill(probe, _PROBE_TIMEOUT_SECONDS)
+            if probe.returncode != 0:
+                return None
+            duration, in_groups = _sprite_plan(probe_out)
         if duration <= 0:
             return None
-
-        frames: list[bytes] = []
-        tile_w = _SPRITE_SCREENSHOT_WIDTH
-        tile_h = 0
-        for seek in _videophash_timestamps(duration):
-            ff = await child_processes.spawn(
-                *_sprite_frame_cmd(file_path, seek),
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
-            raw, _ = await _communicate_or_kill(ff, 30)
-            if ff.returncode != 0 or len(raw) < tile_w * 2 * 3:
-                return None
-            if tile_h == 0:
-                tile_h = len(raw) // (tile_w * 3)
-            frames.append(raw)
+        seeks = _videophash_timestamps(duration)
+        frames = await _sprite_frames_grouped(file_path, seeks) if in_groups else None
+        if frames is None or not _tile_height(frames):
+            frames = await _sprite_frames(file_path, seeks)
+        if frames is None or not _tile_height(frames):
+            return None
         # The montage/DCT math is pure CPU — keep it off the event loop.
-        return await asyncio.to_thread(_videophash_from_tiles, frames, tile_w, tile_h)
+        return await asyncio.to_thread(_videophash_from_tiles, frames,
+                                       _SPRITE_SCREENSHOT_WIDTH, _tile_height(frames))
     except Exception:
         return None
 
 
-async def compute_phash_ffmpeg(file_path: Path) -> Optional[str]:
+async def compute_phash_ffmpeg(file_path: Path, duration: Optional[float] = None) -> Optional[str]:
     """pHash dispatcher (F14): sprite (stash-compatible, default) or legacy frame.
 
     Kept under the historical name so both call sites (scan/match) stay
-    untouched; ``AMM_PHASH_ALGO=frame`` restores the old behavior byte-for-byte.
+    untouched; ``AMM_PHASH_ALGO=frame`` restores the old behavior byte-for-byte,
+    and takes no known ``duration``: it always measures its own.
     """
     if _PHASH_ALGO == "frame":
         return await _compute_frame_phash(file_path)
-    return await compute_videophash(file_path)
+    return await compute_videophash(file_path, duration)
 
 
-def compute_phash_ffmpeg_sync(file_path: Path) -> Optional[str]:
+def compute_phash_ffmpeg_sync(file_path: Path, duration: Optional[float] = None) -> Optional[str]:
     """Sync pHash dispatcher (F14) — see :func:`compute_phash_ffmpeg`."""
     if _PHASH_ALGO == "frame":
         return _compute_frame_phash_sync(file_path)
-    return compute_videophash_sync(file_path)
+    return compute_videophash_sync(file_path, duration)
 
 
 async def _compute_frame_phash(file_path: Path) -> Optional[str]:
@@ -882,4 +1032,6 @@ class StashDBClient:
             url=urls[0] if urls else None,
             performer_credits=performer_credits,
             fanart_url=fanart_url,
+            fingerprints=[{"algorithm": stored.get("algorithm"), "hash": stored.get("hash")}
+                          for stored in data.get("fingerprints") or [] if isinstance(stored, dict)],
         )

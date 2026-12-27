@@ -151,5 +151,28 @@ class SamePlanTest(Library):
         self.assertEqual(renamed, names, "the manual save gives the name the preview showed")
 
 
+class PreviewNamesLimitTest(Library):
+    """The endpoint decides how many rows it names and which paths it will name at all;
+    the page asks again for what is left, it does not get to raise the limit."""
+
+    def names(self, operations):
+        return self.client.post("/api/preview-names", json={
+            "operations": operations, "template": "{scene}", "flat": True}).json()
+
+    def test_one_request_names_five_hundred_rows_and_no_more(self):
+        answer = self.names([self.operation("{scene}")] * 2000)
+        self.assertEqual((len(answer["names"]), len(answer["same"])), (500, 500))
+        self.assertEqual(len(self.names([self.operation("{scene}")] * 500)["names"]), 500)
+        self.assertEqual(len(self.names([self.operation("{scene}")] * 3)["names"]), 3)
+
+    def test_a_row_it_will_not_name_is_empty_and_the_others_are_named(self):
+        allowed = self.operation("{scene}")
+        outside = {**allowed, "old_path": str(self.media.parent / "elsewhere" / "secret.mp4")}
+        relative = {**allowed, "old_path": "relative.mp4"}
+        answer = self.names([allowed, outside, relative, allowed])
+        self.assertEqual(answer["names"], ["Scene Title.mp4", None, None, "Scene Title.mp4"])
+        self.assertEqual(answer["same"][1:3], [None, None])
+
+
 if __name__ == "__main__":
     unittest.main()

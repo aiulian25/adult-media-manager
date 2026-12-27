@@ -4,7 +4,8 @@ services:
     container_name: adult-media-manager
     ports:
       # This machine only by default: the API can move files in your media folders.
-      # To reach it from other devices, set AMM_BIND=0.0.0.0 and AMM_API_TOKEN below.
+      # To reach it from other devices, set AMM_BIND=0.0.0.0; browsers then sign in
+      # with the app's password (printed once in the log on first start).
       - "${AMM_BIND:-127.0.0.1}:${AMM_PORT:-8887}:${AMM_PORT:-8887}"
     environment:
       - PUID=${PUID:-1000}
@@ -13,11 +14,13 @@ services:
       # Media ownership is left alone. Set to 1 to give each mounted media folder itself
       # (never the files inside it) to PUID:PGID at startup.
       - AMM_FIX_MEDIA_OWNERSHIP=${AMM_FIX_MEDIA_OWNERSHIP:-0}
-      # Access token. Set a long random value (e.g. `openssl rand -hex 32`) whenever
-      # the port is reachable from other devices. Empty = no authentication.
+      # Access token for scripts (e.g. `openssl rand -hex 32`), sent as X-AMM-Token.
+      # Browsers sign in with the app's password, with or without it.
       - AMM_API_TOKEN=${AMM_API_TOKEN:-}
-      # Comma-separated domain names this app is served under, needed behind a reverse
-      # proxy when AMM_API_TOKEN is empty. Addresses and local names always work.
+      # 1 = no password sign-in, for a reverse proxy that does its own login.
+      - AMM_ALLOW_UNAUTHENTICATED=${AMM_ALLOW_UNAUTHENTICATED:-0}
+      # Comma-separated domain names this app is served under. Only needed with
+      # AMM_ALLOW_UNAUTHENTICATED=1 and no token. Addresses and local names always work.
       - AMM_ALLOWED_HOSTS=${AMM_ALLOWED_HOSTS:-}
       # Local host names posters may be fetched from. Empty = public addresses only.
       - AMM_ARTWORK_ALLOWED_HOSTS=${AMM_ARTWORK_ALLOWED_HOSTS:-}
@@ -84,6 +87,9 @@ services:
       - AMM_SCAN_WORKERS=${AMM_SCAN_WORKERS:-}
       - AMM_SCAN_PHASH=${AMM_SCAN_PHASH:-}
       - AMM_PHASH_ALGO=${AMM_PHASH_ALGO:-}
+      - AMM_PHASH_GROUPED=${AMM_PHASH_GROUPED:-}
+      - AMM_TPDB_SEND_YEAR=${AMM_TPDB_SEND_YEAR:-}
+      - AMM_TPDB_SEND_HASH=${AMM_TPDB_SEND_HASH:-}
       - AMM_HISTORY_MAX=${AMM_HISTORY_MAX:-}
       - AMM_EMBED_CONCURRENCY=${AMM_EMBED_CONCURRENCY:-}
       - AMM_EMBED_STAGING=${AMM_EMBED_STAGING:-}
@@ -112,6 +118,19 @@ services:
 
       # Network mount (NFS/SMB):
       # - /mnt/nas:/mnt/nas:rw
+    # The container starts as root only to give /data to PUID:PGID, then switches to
+    # them for good. That start needs these four capabilities and no others:
+    # DAC_READ_SEARCH is what lets it read a /data that only its previous owner
+    # can open, after PUID or PGID changed. With `user: "1000:1000"` none is needed.
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_READ_SEARCH
+      - SETGID
+      - SETUID
     restart: unless-stopped
     logging:
       driver: "json-file"

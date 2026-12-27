@@ -68,6 +68,7 @@ function drive({ opCount, idsPerChunk }) {
     let chunkIndex = 0;
 
     const sandbox = {
+        markReviewChanged() {},
         console,
         // --- the pieces of the real module under test ---
         CHUNK_SIZE: 10,

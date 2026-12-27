@@ -38,7 +38,8 @@ async function pick(answer) {
     const sandbox = {
         matchedResults: [{ original: { oshash: '0123456789abcdef' }, match: { title: 'A' },
                            alternatives: [{ title: 'B', id: 'b' }], user_confirmed: false }],
-        displayMatches() {}, t: key => key, showToast: title => toasts.push(title),
+        selectedMatchIndices: new Set(),
+        displayMatches() {}, _redrawCard() {}, t: key => key, showToast: title => toasts.push(title),
         fetch: async () => { if (answer instanceof Error) throw answer; return answer; },
     };
     vm.createContext(sandbox);

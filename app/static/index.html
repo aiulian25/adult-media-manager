@@ -15,6 +15,38 @@
     <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
+    <!-- ═══ Sign-in ═══ shown by core.js when the server asks for the password; it
+         covers the app, which stays inert underneath until then. -->
+    <div class="login-screen" id="login-screen" hidden>
+        <header class="login-bar">
+            <img src="/static/icon-64.png" alt="" width="28" height="28">
+            <span>AMM</span>
+        </header>
+        <main class="login-main">
+            <img class="login-logo" src="/static/icon.png" alt="" width="112" height="112">
+            <div class="login-heading">
+                <h1>Adult Media Manager</h1>
+                <p id="login-lead" data-i18n="auth.lead">Enter the password for this server to continue.</p>
+            </div>
+            <form class="login-form" id="login-form">
+                <label for="login-secret" id="login-label" data-i18n="auth.password">Password</label>
+                <div class="login-row">
+                    <input type="password" id="login-secret" class="glass-input"
+                           autocomplete="current-password" spellcheck="false" required>
+                    <button type="submit" class="btn btn-primary" id="login-submit" data-i18n="auth.submit">Unlock</button>
+                </div>
+                <label class="login-keep">
+                    <input type="checkbox" id="login-keep" checked>
+                    <span data-i18n="auth.keep">Keep this device signed in</span>
+                </label>
+                <p class="login-error" id="login-error" role="alert"></p>
+            </form>
+            <p class="login-insecure" id="login-insecure" role="note" data-i18n="auth.insecure" hidden>This connection is not encrypted. Anyone on the same network can read what you type here. Sign in only on a network you trust, or put the server behind HTTPS.</p>
+            <p class="login-help" id="login-help" data-i18n="auth.help">First time here? The password was written to the app's log when it first started. In Docker: docker logs adult-media-manager. You can change it afterwards in Settings.</p>
+        </main>
+        <footer class="login-footer" data-i18n="auth.footer">Running on your own server</footer>
+    </div>
+
     <!-- Background (retired in the flat revamp; hidden via CSS, markup kept harmless) -->
     <div class="bg-blobs">
         <div class="blob blob-1"></div>
@@ -330,6 +362,17 @@
                     </span>
                 </div>
 
+                <div class="set-row">
+                    <span class="set-main">
+                        <label class="set-label" for="settings-second-source" data-i18n="settings.second_source">Ask the other source when the chosen one finds nothing</label>
+                        <span class="set-hint" data-i18n="settings.second_source_hint">Off by default. When the source you match against has no scene for a file, the other one is asked too, if its API key is set. A match it finds is marked as its own.</span>
+                        <span class="set-hint" id="settings-second-source-counts" hidden></span>
+                    </span>
+                    <span class="set-ctl is-check">
+                        <input type="checkbox" id="settings-second-source">
+                    </span>
+                </div>
+
                 <!-- ── API keys ─────────────────────────────────────────── -->
                 <h4 class="settings-section-title" data-i18n="settings.section_api">API Keys</h4>
                 <p class="settings-hint" id="settings-hint-text">
@@ -423,6 +466,24 @@
                 </div>
                 <div id="backup-list" class="watch-list"></div>
                 <div id="backup-preview" class="backup-preview" hidden aria-live="polite"></div>
+
+                <div id="access-section" hidden>
+                    <h4 class="settings-section-title" data-i18n="access.title">Access password</h4>
+                    <span class="set-hint" id="access-hint"></span>
+                    <div class="access-fields" id="access-fields">
+                        <input type="password" id="access-current" class="glass-input" autocomplete="current-password"
+                               data-i18n="access.current" data-i18n-attr="placeholder" placeholder="Current password">
+                        <input type="password" id="access-new" class="glass-input" autocomplete="new-password"
+                               data-i18n="access.new" data-i18n-attr="placeholder" placeholder="New password">
+                        <input type="password" id="access-repeat" class="glass-input" autocomplete="new-password"
+                               data-i18n="access.repeat" data-i18n-attr="placeholder" placeholder="New password again">
+                    </div>
+                    <div class="watch-add">
+                        <button id="access-change" class="glass-btn" type="button" data-i18n="access.change">Change password</button>
+                        <button id="access-sign-out" class="glass-btn" type="button" data-i18n="access.sign_out">Sign out</button>
+                    </div>
+                    <p id="access-message" class="access-message" aria-live="polite"></p>
+                </div>
 
                 <h4 class="settings-section-title" data-i18n="settings.section_update">Software update</h4>
                 <div id="update-card-slot"></div>
@@ -835,7 +896,9 @@
                 <div class="scene-title" data-nomatch></div>
                 <div class="file-name match-original match-original-nomatch" data-original></div>
                 <button class="glass-btn match-edit-manual" data-edit></button>
+                <button class="glass-btn match-edit-manual" data-alts-toggle hidden></button>
                 <button class="glass-btn match-edit-manual match-remove-btn" data-remove></button>
+                <div class="match-alts" data-alts hidden></div>
             </div>
         </div>
     </template>

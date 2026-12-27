@@ -115,15 +115,15 @@ function _cardName(result) {
 
 // ── Review commands ─────────────────────────────────────────────────────────
 
-function _showCard(card) {
-    resultsContainer.querySelectorAll('.is-current').forEach(other => {
-        other.classList.remove('is-current');
+function _showCard(row) {
+    // A row of the expanded list may not have its card yet: it is built on arrival.
+    const card = _buildWaitingCard(row);
+    resultsContainer.querySelectorAll(`.${CURRENT_CARD_CLASS}`).forEach(other => {
+        other.classList.remove(CURRENT_CARD_CLASS);
         other.removeAttribute('aria-current');
     });
     _reviewCursor = _cardIndex(card);
-    card.classList.add('is-current');
-    card.setAttribute('aria-current', 'true');
-    card.tabIndex = -1;
+    _markCurrentCard(card);
     card.focus({ preventScroll: true });
     card.scrollIntoView({ block: 'nearest' });
 }
@@ -136,9 +136,11 @@ function _moveReviewCursor(context, step) {
     _showCard(cards[next]);
 }
 
-/** Redraw the rows and stay on `index`, or on the card now in its place. */
-function _redrawAt(index, position) {
-    displayMatches(false);
+/** Redraw the card of the row that `changed` and stay on `index`, or on the card
+ *  now in its place. Only that card is rebuilt, unless the change took it out of
+ *  the filtered list; then the list is. */
+function _redrawAt(index, position, changed) {
+    _redrawCard(changed);
     const cards = _reviewCards();
     const card = document.getElementById(COMMAND_CARD_PREFIX + index) || cards[Math.min(position, cards.length - 1)];
     if (card) _showCard(card);
@@ -147,8 +149,9 @@ function _redrawAt(index, position) {
 const DECISIONS = {
     accept(result, index) {
         delete result.postponed;
+        result.approved = true;
         selectedMatchIndices.add(index);
-        if (!result.user_confirmed) _confirmOnServer(result, result.match, result.match, () => _redrawAt(_reviewCursor, 0));
+        if (!result.user_confirmed) _confirmOnServer(result, result.match, result.match, () => _redrawAt(_reviewCursor, 0, index));
     },
     reject(result, index) {
         delete result.postponed;
@@ -167,7 +170,7 @@ function _decide(context, decision) {
     const following = cards[position + 1] || card;
     DECISIONS[decision](result, index);
     _announce(t(`commands.done_${decision}`, { name: _cardName(result) }));
-    _redrawAt(_cardIndex(following), position + 1);
+    _redrawAt(_cardIndex(following), position + 1, index);
 }
 
 function _clickInCard(context, selector) {

@@ -9,6 +9,8 @@ import json
 import mimetypes
 import copy
 import asyncio
+import weakref
+from datetime import date
 import functools
 import threading
 import atexit
@@ -21,12 +23,12 @@ from urllib.parse import urlsplit
 import io
 import sqlite3
 import xml.etree.ElementTree as ET
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from itertools import chain
 import shutil
 import stat
 from pathlib import Path
-from collections import Counter
+from collections import Counter, deque
 from typing import Optional
 
 import httpx
@@ -47,7 +49,7 @@ from app.core.detector import (
     VIDEO_EXTENSIONS, SUBTITLE_EXTENSIONS,
 )
 from app.core.matcher import (
-    score_match, find_best_match, match_site, match_duration, normalize as _perf_normalize,
+    rank_candidates, Ranking, match_site, match_duration, normalize as _perf_normalize,
     _performer_pair_score, PARTIAL_NAME_SCORE as _PARTIAL_NAME_SCORE,
 )
 from app.core.formatter import (
@@ -55,6 +57,7 @@ from app.core.formatter import (
 )
 from app.core.api_guard import (
     ApiGuard, ApiGuardMiddleware, SESSION_COOKIE, SESSION_LIFETIME_SECONDS, SESSION_PATH,
+    SIGN_IN_WITH_PASSWORD,
 )
 from app.core.path_policy import FORBIDDEN_MESSAGE, is_path_allowed
 from app.core.renamer import (
@@ -74,7 +77,7 @@ from app.core.dedupe import (
 )
 from app.core.file_commit import (
     PRIVATE_FILE_MODE, UNREADABLE_COPY_MARK, copy_attributes, create_private_file, create_sibling_temp,
-    flush_to_disk, keep_unreadable_copy, verify_size,
+    flush_to_disk, inherited_descriptors, keep_unreadable_copy, pinned_entry, verify_size,
 )
 from app.core.staging import StagingArea, WORK_FILE_PREFIX, prepare_staging
 from app.core.tools import (
@@ -83,7 +86,7 @@ from app.core.tools import (
 from app.core.jobs import JobStore
 from app.core.review_sessions import ReviewSessionStore, RevisionConflict
 from app.core.watchers import WatchStore, poll_root, root_device
-from app.core import backup, metadata_merge, metadata_patch, provider_budget
+from app.core import backup, login, metadata_merge, metadata_patch, provider_budget
 from app.core.sidecars import (
     ACTION_SIDECAR_REPLACED, SIDECAR_ACTIONS, SIDECAR_BACKUP_FOLDER, ForeignSidecarLink, is_sidecar_backup,
     write_sidecar_file,
@@ -292,6 +295,19 @@ def _render_index() -> str:
     token = _asset_version()
     html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
     return _ASSET_URL_RE.sub(lambda m: f'{m.group(1)}{m.group(2)}?v={token}"', html)
+
+
+# Sent with every answer, refusals included. nosniff: a file is only ever treated
+# as the type the server says it is. Referrer-Policy: a link or image on another
+# site is never told the address this app is reached at.
+_EVERY_RESPONSE_HEADERS = {"X-Content-Type-Options": "nosniff", "Referrer-Policy": "same-origin"}
+
+
+@app.middleware("http")
+async def _headers_on_every_response(request, call_next):
+    response = await call_next(request)
+    response.headers.update(_EVERY_RESPONSE_HEADERS)
+    return response
 
 
 @app.middleware("http")
@@ -1155,10 +1171,22 @@ async def _start_watching_folders():
 @app.on_event("startup")
 async def _startup_access_notice():
     _report_environment_settings()
+    if _api_guard.password_login:
+        _announce_new_password()
+        return
     if not _AMM_NATIVE and not _api_guard.token:
-        print("NOTICE: AMM_API_TOKEN is not set, so anyone who can reach this port can use "
-              "the API and move files in your media directories. Keep the port private or "
-              "set a token (see DEPLOYMENT.md).")
+        print("NOTICE: AMM_ALLOW_UNAUTHENTICATED=1 and AMM_API_TOKEN is not set, so anyone "
+              "who can reach this port can use the API and move files in your media "
+              "directories. Keep the port private (see DEPLOYMENT.md).")
+
+
+def _announce_new_password() -> None:
+    generated = _login.ensure_password()
+    if not generated:
+        return
+    print(f"NOTICE: Sign-in password, generated and shown only this once: {generated}\n"
+          f"NOTICE:   Change it in Settings > Access password. Lost it? Delete "
+          f"{_PASSWORD_FILE} and restart for a new one.", flush=True)
 
 
 @app.on_event("startup")
@@ -1640,14 +1668,22 @@ class ManualMetadataRequest(BaseModel):
         return v
 
 
+# The NFOs this app writes are a few kilobytes; one with a long description and
+# hundreds of tags stays far below this.
+_NFO_MAX_BYTES = 2 * 1024 * 1024
+
+
 def _parse_nfo(nfo_path: Path) -> dict | None:
     """
     Parse a Jellyfin-compatible NFO sidecar written by write_nfo().
     Returns a metadata dict on success, None if the file is missing/malformed.
     Intentionally never raises — a bad NFO must never break scanning.
     """
-    import xml.etree.ElementTree as ET
     try:
+        # The parser reads the whole file into memory, and this one comes from
+        # the media folder: one too large to be a sidecar is treated as unreadable.
+        if nfo_path.stat().st_size > _NFO_MAX_BYTES:
+            return None
         tree = ET.parse(nfo_path)
         root = tree.getroot()
         def _text(tag: str) -> str:
@@ -1668,6 +1704,10 @@ def _parse_nfo(nfo_path: Path) -> dict | None:
         # keeps its scene id/source across rescans instead of losing them the
         # moment the only copy lives in the sidecar.
         uid = root.find("uniqueid")
+        # Every typed id, so the one for the provider being asked is found even
+        # when another provider's is listed first.
+        scene_ids = {(found.get("type") or "").strip().lower(): (found.text or "").strip()
+                     for found in reversed(root.findall("uniqueid"))}
         return {
             "title":        _text("title"),
             "site":         _text("studio"),
@@ -1677,6 +1717,7 @@ def _parse_nfo(nfo_path: Path) -> dict | None:
             "description":  _text("plot"),
             "scene_id":     (uid.text or "").strip() if uid is not None else "",
             "source":       (uid.get("type") or "").strip() if uid is not None else "",
+            "scene_ids":    {kind: scene_id for kind, scene_id in scene_ids.items() if kind and scene_id},
         }
     except Exception:
         return None
@@ -1712,6 +1753,9 @@ _SCAN_PHASH: bool = os.getenv("AMM_SCAN_PHASH", "0") == "1"
 # (some HDD-backed SMB shares collapse when several readers interleave); the
 # probes only read file headers, so they are far lighter than a parallel remux.
 _SCAN_WORKERS: int = max(1, min(16, int(os.getenv("AMM_SCAN_WORKERS", "8") or 8)))
+# How far past the next file to emit a streamed scan may start work, so one slow
+# file holds back the output but not the workers.
+_SCAN_WINDOW: int = _SCAN_WORKERS * 4
 
 # When renaming an API-matched scene, download the scene's poster image and save
 # it next to the video as "<stem>-poster.jpg" (referenced by the NFO) so
@@ -1738,7 +1782,7 @@ def _probe_duration_seconds(path: Path) -> Optional[float]:
         out = subprocess.run(
             [ffprobe_path(), *LOCAL_INPUT_ONLY, "-v", "error", "-show_entries", "format=duration",
              "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
-            capture_output=True, text=True, timeout=8,
+            capture_output=True, text=True, timeout=8, pass_fds=inherited_descriptors([path]),
         )
         val = float(out.stdout.strip())
         return val if val > 0 else None
@@ -1844,10 +1888,60 @@ def _known_site_norms() -> set:
             for s in _load_known_sites() if s.get("name")}
 
 
+def _is_version(path: Path, generation: dict) -> bool:
+    """Whether the file at ``path`` is still the version ``generation`` describes."""
+    try:
+        return file_generation(path.stat()) == generation
+    except OSError:
+        return False
+
+
+def _phash_of_this_version(path: Path, generation: dict, duration: Optional[float]) -> Optional[str]:
+    """Decode a pHash during a scan; None if the file changed while it was read,
+    since the hash then describes neither version for certain. ``duration``: the
+    one the scan holds for this version, so the decoder need not measure it again."""
+    phash = compute_phash_ffmpeg_sync(path, duration)
+    return phash if phash and _is_version(path, generation) else None
+
+
+def _measured_duration(path: Path, generation: dict) -> Optional[float]:
+    """The duration the catalog holds for exactly this version of the file. It is
+    what a scan read from the container, the same number the decoder would read,
+    so sampling from it gives the same frames. A duration sent with a request is
+    not used: only one measured for these bytes will do."""
+    row = catalog.get_scanned([str(path)]).get(str(path))
+    is_this_version = bool(row) and all(row[field] == value for field, value in generation.items())
+    return row["duration"] if is_this_version else None
+
+
+# What _build_file_entry returns for a file an incremental scan leaves out
+# without reading it: organised, unchanged, its sidecar still good.
+SETTLED = object()
+
+
+def _is_settled(path: Path, row: Optional[dict]) -> bool:
+    """Whether the catalog already holds everything about this file: it was
+    organised, it is still the very version that was organised, and the sidecar
+    that marks it organised still reads. Anything else is looked at afresh."""
+    if not row or not row["organized"] or row["content_changed"]:
+        return False
+    try:
+        generation = file_generation(path.stat())
+    except OSError:
+        return False
+    is_same_version = all(row[field] == value for field, value in generation.items())
+    return is_same_version and _parse_nfo(path.with_suffix(".nfo")) is not None
+
+
 def _build_file_entry(p: Path, known_sites: Optional[set] = None,
                       include_hidden: bool = False,
-                      known: Optional[dict] = None) -> Optional[dict]:
+                      known: Optional[dict] = None,
+                      skip_organized: bool = False):
     """Build the scan ``file_entry`` for one path, or None to skip it.
+
+    With ``skip_organized`` a file the catalog has settled (see _is_settled) is
+    answered with ``SETTLED`` before it is hashed, parsed or probed: an
+    incremental rescan lists none of those files, so it need not read them.
 
     All blocking filesystem/CPU work for a single file (existence/stat, NFO XML
     parse, regex detection, oshash, optional ffprobe) lives here so it can be run
@@ -1868,6 +1962,8 @@ def _build_file_entry(p: Path, known_sites: Optional[set] = None,
         return None
     if p.suffix.lower() not in _SCAN_MEDIA_EXTS:
         return None
+    if skip_organized and _is_settled(p, (known or {}).get(str(p))):
+        return SETTLED
 
     try:
         det = detect(p, known_sites=known_sites)
@@ -1890,18 +1986,23 @@ def _build_file_entry(p: Path, known_sites: Optional[set] = None,
     phash = None
     if is_video_file(p):
         oshash = compute_oshash(p)
-        # Reuse the duration the catalog already holds only for this exact version
-        # of the file (F12): a replacement can have the same size.
+        # Reuse what the catalog already holds only for this exact version of
+        # the file (F12): a replacement can have the same size.
         cached = (known or {}).get(str(p))
-        if cached and cached["oshash"] == oshash and all(
-                cached[field] == value for field, value in generation.items()):
+        same_version = bool(cached) and cached["oshash"] == oshash and all(
+            cached[field] == value for field, value in generation.items())
+        if same_version and cached["duration"] is not None:
             duration_seconds = cached["duration"]
         elif _SCAN_PROBE_DURATION:
             duration_seconds = _probe_duration_seconds(p)
+        # A pHash made earlier by the current algorithm, by a scan or by a match,
+        # rides along so matching never decodes this version again.
+        if same_version and cached["phash_algorithm"] == phash_algorithm():
+            phash = cached["phash"]
         # pHash (opt-in via AMM_SCAN_PHASH) — enables near-duplicate detection of
         # re-encodes. Best-effort: None on any failure, so scanning never breaks.
-        if _SCAN_PHASH:
-            phash = compute_phash_ffmpeg_sync(p)
+        if phash is None and _SCAN_PHASH:
+            phash = _phash_of_this_version(p, generation, duration_seconds)
 
     return {
         "path":             str(p),
@@ -1932,6 +2033,10 @@ def _build_file_entry(p: Path, known_sites: Optional[set] = None,
         # F8: "folder" when site/title/date were inferred from a directory
         # name (gap-fill only) — the UI shows a 📁 hint on such rows.
         "context_source":   det.context_source,
+        # What to search for, and the other ways the name can be read; the
+        # ranking tries each against the candidates.
+        "search_text":      det.search_text,
+        "readings":         det.readings,
         # Subtitle files are companions of a video, not standalone scenes (F2).
         # The UI hides a subtitle row when its sibling video is in the same scan
         # (it will be moved along with the video); orphan subtitles still show.
@@ -1964,10 +2069,12 @@ def _annotate_catalog_states(files: list[dict]) -> None:
                 f["content_changed"] = True
                 f["user_confirmed"] = False
                 f["canonical_scene_id"] = None
+                f["canonical_source"] = None
                 f["catalog_organized"] = False
                 continue
             f["user_confirmed"] = st["user_confirmed"]
             f["canonical_scene_id"] = st["canonical_scene_id"]
+            f["canonical_source"] = st["source_system"]
             nfo_present = bool(f.get("already_organized"))
             if st["organized"] and not nfo_present:
                 catalog.set_organized(f["path"], False)
@@ -2004,11 +2111,11 @@ def scan_directory(req: ScanRequest):
     # entries _SCAN_WORKERS at a time. This endpoint is a plain def running in
     # FastAPI's worker threadpool, so it fans out with a ThreadPoolExecutor
     # rather than asyncio.to_thread. Executor.map preserves input order.
-    _known = catalog.get_durations([str(q) for q in paths])
+    _known = catalog.get_scanned([str(q) for q in paths])
     with ThreadPoolExecutor(max_workers=_SCAN_WORKERS) as pool:
         built = pool.map(
-            lambda q: _build_file_entry(q, _ks, req.include_hidden, _known), paths)
-        files = [e for e in built if e is not None]
+            lambda q: _build_file_entry(q, _ks, req.include_hidden, _known, req.skip_organized), paths)
+        files = [e for e in built if e is not None and e is not SETTLED]
 
     # ── Catalog (R1): record this scan + apply incremental rescan ───────────
     try:
@@ -2114,42 +2221,63 @@ async def scan_stream(request: Request, session_id: str = Query(...)):
                     print(f"WARNING: catalog upsert (stream) failed: {e}")
                 batch.clear()
 
-        # Durations this library already has (see Catalog.get_durations): a
-        # rescan of unchanged files then costs no ffprobe at all. One query for
-        # the whole scan, off the loop.
+        # What this library already measured (see Catalog.get_scanned): a rescan
+        # of unchanged files then costs no ffprobe and no decode at all. One
+        # query for the whole scan, off the loop.
         try:
             known_durations = await asyncio.to_thread(
-                catalog.get_durations, [str(q) for q in paths])
+                catalog.get_scanned, [str(q) for q in paths])
         except Exception as e:
-            print(f"WARNING: catalog get_durations failed: {e}")
+            print(f"WARNING: catalog get_scanned failed: {e}")
             known_durations = {}
 
+        window: deque = deque()   # (index, path, task) of files started and not yet emitted
         try:
-            # Files are processed _SCAN_WORKERS at a time. asyncio.gather returns
-            # results in input order, so events are emitted in exactly the order
-            # a serial scan produced them — only the waiting overlaps. The stop
-            # check moves from per-file to per-chunk, so a Stop costs at most one
-            # chunk of already-running work.
-            for start in range(0, len(paths), _SCAN_WORKERS):
+            # _SCAN_WORKERS files are being read at any moment, and a finished
+            # worker takes the next file at once instead of waiting for the
+            # slowest of its group. Results are still emitted in input order: a
+            # file that finishes early waits in the window for the ones before
+            # it. A Stop costs at most the files already started.
+            reading = asyncio.Semaphore(_SCAN_WORKERS)
+
+            async def _read(q: Path):
+                async with reading:
+                    return await asyncio.to_thread(_build_file_entry, q, _scan_known_sites, req.include_hidden,
+                                                   known_durations, req.skip_organized)
+
+            started = 0
+            while started < total or window:
                 # Stop point: the client closed the stream → keep partial results.
                 if await request.is_disconnected():
                     stopped = True
                     break
 
-                chunk = paths[start:start + _SCAN_WORKERS]
-                entries = await asyncio.gather(*(
-                    asyncio.to_thread(_build_file_entry, q, _scan_known_sites,
-                                      req.include_hidden, known_durations)
-                    for q in chunk))
+                while started < total and len(window) < _SCAN_WINDOW:
+                    window.append((started, paths[started], asyncio.create_task(_read(paths[started]))))
+                    started += 1
 
-                # One catalog round-trip for the whole chunk instead of one per
+                # The next file in order, and every finished one right behind it.
+                ready = [window.popleft()]
+                await ready[0][2]
+                while window and window[0][2].done():
+                    ready.append(window.popleft())
+                entries = [reader.result() for _i, _p, reader in ready]
+
+                # One catalog round-trip for the whole group instead of one per
                 # file; _annotate_catalog_states already takes a list.
-                built = [e for e in entries if e is not None]
+                built = [e for e in entries if e is not None and e is not SETTLED]
                 if built:
                     await asyncio.to_thread(_annotate_catalog_states, built)
 
-                for offset, (p, entry) in enumerate(zip(chunk, entries)):
-                    i = start + offset
+                for (i, p, _reader), entry in zip(ready, entries):
+                    if entry is SETTLED:
+                        # Organised and unchanged: left out unread (incremental rescan).
+                        yield (
+                            "event: progress\ndata: "
+                            + json.dumps({"done": i + 1, "total": total, "filename": p.name})
+                            + "\n\n"
+                        )
+                        continue
                     if entry is None:
                         # Classify WHY this candidate was skipped, for the
                         # summary (F9). Order mirrors _build_file_entry's own
@@ -2199,6 +2327,8 @@ async def scan_stream(request: Request, session_id: str = Query(...)):
                     )
                     yield "event: result\ndata: " + json.dumps({"file": entry}) + "\n\n"
         finally:
+            for _i, _p, reader in window:
+                reader.cancel()
             await _flush_upsert()
 
         yield (
@@ -2769,38 +2899,138 @@ async def tpdb_scene_lookup(req: StashDBLookupRequest):
     return {"scene": _tpdb_scene_to_dict(scene)}
 
 
-def _dedup_alternatives(results: list[dict], best: dict) -> list[dict]:
-    """Build the alternatives list keyed by scene ``id`` (review item D8).
+# The strongest candidate is the suggestion; this many more are offered beside it.
+_SHOWN_ALTERNATIVES_MAX = 4
+RETRIEVED_BY_FINGERPRINT = "fingerprint"
+RETRIEVED_BY_PARSE = "parse"
+RETRIEVED_BY_SEARCH = "search"
+RETRIEVED_BY_SCENE_ID = "scene_id"
+REVIEW_DETAILS = "details"
+# An id is a path segment of the request, so only a well-formed one is sent.
+_SCENE_ID_FORMATS = {"tpdb": re.compile(r"[A-Za-z0-9-]{1,64}"), "stashdb": _UUID_RE}
+_NOT_A_PROVIDER_ID = "manual"
 
-    The old filter compared whole dicts (``r != best_match``), which is brittle:
-    equality is order-sensitive on list fields like ``performers``/``tags``, so a
-    re-ordered duplicate slipped through while a structurally-identical alt could
-    be dropped. We instead exclude the chosen match by identity *and* by id, and
-    drop any further duplicates sharing an id. Items without a usable id are kept
-    as-is (can't be deduped reliably) — only the chosen object is removed by
-    identity in that case.
+
+def _recorded_scene_id(file_data: dict, source: str) -> Optional[str]:
+    """The id ``source`` gave this file's scene, as its NFO or the catalog recorded it.
+
+    None when neither names one for this provider, when the file's content
+    changed since, when the two disagree, or when it is not a well-formed id.
     """
-    best_id = best.get("id") if isinstance(best, dict) else None
-    seen: set = set()
-    out: list[dict] = []
-    for r in results:
-        if r is best:
-            continue
-        rid = r.get("id")
-        if rid is not None:
-            if rid == best_id or rid in seen:
-                continue
-            seen.add(rid)
-        out.append(r)
-    return out
+    if file_data.get("content_changed"):
+        return None
+    nfo = file_data.get("nfo_metadata")
+    typed_ids = nfo.get("scene_ids") if isinstance(nfo, dict) else None
+    recorded = {str((typed_ids or {}).get(source) or "").strip()}
+    if file_data.get("canonical_source") == source:
+        recorded.add(str(file_data.get("canonical_scene_id") or "").strip())
+    recorded -= {"", _NOT_A_PROVIDER_ID}
+    if len(recorded) != 1:
+        return None
+    scene_id = recorded.pop()
+    return scene_id if _SCENE_ID_FORMATS[source].fullmatch(scene_id) else None
+
+
+def _match_recorded_scene(file_data: dict, scene: dict) -> dict:
+    """The result for a scene looked up by the id on record, not searched for.
+
+    Like a single fingerprint hit, it is shown at the floor unless the file's own
+    details speak against it; then they are all the score says, and it waits.
+    """
+    ranking = rank_candidates(file_data, [scene], alias_resolver=_alias_lookup,
+                              site_resolver=_site_lookup, identified=True)
+    result = _ranked_match(file_data, ranking, RETRIEVED_BY_SCENE_ID)
+    score = ranking.best.score
+    disagrees = (score.coverage >= _DETAILS_CONFLICT_COVERAGE
+                 and score.agreement < _DETAILS_CONFLICT_AGREEMENT)
+    reasons = result["review_reasons"] + ([REVIEW_DETAILS] if disagrees else [])
+    floor = 0.0 if reasons else _FINGERPRINT_FLOOR
+    return {**result, "confidence": max(result["confidence"], floor), "review_reasons": reasons}
+
+
+def _search_text(file_data: dict) -> str:
+    """What to search a provider for: the name's words without release tags.
+
+    A name with no words in it (a number, a date) is no title to search for.
+    The file's performer then stands in, with its release date when it has a
+    real one; with neither, the name is all there is.
+    """
+    title = (file_data.get("search_text") or file_data.get("scene_title")
+             or file_data.get("normalized_name") or file_data.get("clean_name", ""))
+    performer = (file_data.get("performers") or [""])[0]
+    has_words = any(character.isalpha() for character in title)
+    if has_words or not performer:
+        return title
+    released = str(file_data.get("release_date") or "") if _release_year(file_data) else ""
+    return f"{performer} {released}".strip()
+
+
+async def _search_then_broaden(file_data: dict, provider, narrow, broad, as_scene) -> Ranking:
+    """Rank a search made with one extra clue; if nothing clears the bar, drop the
+    clue once and rank both answers together. ``broad`` is None when there was no clue.
+
+    A search that failed (the provider refused, throttled or could not be
+    reached) is not followed by another: it would fail the same way, and one
+    more request is the last thing a throttled provider needs. ``provider``
+    still holds that failure in ``last_error`` afterwards, for the caller to
+    report: a lookup that failed is not a scene that does not exist.
+    """
+    found = await narrow()
+    ranking = rank_candidates(file_data, [as_scene(scene) for scene in found],
+                              alias_resolver=_alias_lookup, site_resolver=_site_lookup)
+    if ranking.accepted or broad is None or provider.last_error:
+        return ranking
+    found = found + await broad()
+    return rank_candidates(file_data, [as_scene(scene) for scene in found],
+                           alias_resolver=_alias_lookup, site_resolver=_site_lookup)
+
+
+def _ranked_match(file_data: dict, ranking: Ranking, retrieved_by: str) -> dict:
+    """The match result for a ranking's strongest scene, with what the choice rests on."""
+    best = ranking.best
+    _add_known_site(best.scene.get("site") or "", best.scene.get("network") or "")
+    return {
+        "original": file_data,
+        "match": best.scene,
+        "confidence": round(best.score.agreement * 100, 1),
+        "coverage": round(best.score.coverage, 3),
+        "match_fields": best.score.fields,
+        "alternatives": [candidate.scene for candidate in ranking.candidates[1:1 + _SHOWN_ALTERNATIVES_MAX]],
+        "review_reasons": ranking.review_reasons(),
+        "ranking": {
+            "retrieved_by": retrieved_by,
+            "considered": len(ranking.candidates),
+            "provider_position": best.position,
+            "lead": None if ranking.lead is None else round(ranking.lead, 3),
+            # The other reading of the file's name that this scene bore out, if one did.
+            "read_as": (file_data.get("readings") or [])[best.reading - 1] if best.reading else None,
+        },
+    }
+
+
+def _unmatched_with_suggestions(file_data: dict, ranking: Ranking, lookup_error: Optional[str] = None) -> dict:
+    """Nothing cleared the bar: no match, but the closest scenes stay on offer.
+
+    ``lookup_error``: the last search failed (F15). The row then says the lookup
+    errored and offers a retry instead of passing for "scene not in database".
+    """
+    shown = ranking.candidates[:1 + _SHOWN_ALTERNATIVES_MAX]
+    unmatched = {"original": file_data, "match": None, "confidence": 0,
+                 "alternatives": [candidate.scene for candidate in shown]}
+    return {**unmatched, "lookup_error": lookup_error} if lookup_error else unmatched
+
+
+# A sprite pHash on the wire is a 64-bit number in lowercase hex without padding
+# (the stash-box format), so one whose leading digits are zero is shorter than 16.
+_PHASH_FORMAT = re.compile(r"[0-9a-f]{1,16}")
 
 
 def _cheap_phash(file_data: dict, file_path: Path) -> Optional[str]:
     """F3: resolve a pHash without running ffmpeg — request payload, then
     catalog row. A hash is reused only when it was made by the current algorithm
-    from this exact version of the file (F12), and only in wire format (16
-    lowercase hex) — the payload crosses the API boundary, so it must never reach
-    StashDB unvalidated."""
+    from this exact version of the file (F12), and only in wire format (lowercase
+    hex, up to 16 digits) — the payload crosses the API boundary, so it must never
+    reach StashDB unvalidated."""
     try:
         generation = file_generation(file_path.stat())
     except OSError:
@@ -2808,18 +3038,149 @@ def _cheap_phash(file_data: dict, file_path: Path) -> Optional[str]:
     algorithm = phash_algorithm()
     claimed = file_data.get("phash")
     if (isinstance(claimed, str)
-            and re.fullmatch(r"[0-9a-f]{16}", claimed)
+            and _PHASH_FORMAT.fullmatch(claimed)
             and file_data.get("phash_algorithm") == algorithm
-            and all(file_data.get(field) == value for field, value in generation.items())):
+            and all(_same_as_sent(file_data.get(field), value) for field, value in generation.items())):
         return claimed
     phash = catalog.get_phash(str(file_path), generation, algorithm)
-    if phash is not None and not re.fullmatch(r"[0-9a-f]{16}", phash):
+    if phash is not None and not _PHASH_FORMAT.fullmatch(phash):
         return None
     return phash
 
 
+# A pHash decode starts dozens of FFmpeg processes, so however many match runs
+# are open, only this many videos are decoded at once in the whole app.
+_LIVE_DECODE_LIMIT = 5
+_OSHASH_FORMAT = re.compile(r"[0-9a-f]{16}")
+# One limit per event loop: asyncio primitives belong to the loop that first waits on them.
+_decode_limits: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+# Decodes under way, by file version and algorithm, so two requests share one.
+_phash_decodes: dict[tuple, asyncio.Task] = {}
+
+
+def _decode_limit() -> asyncio.Semaphore:
+    return _decode_limits.setdefault(asyncio.get_running_loop(), asyncio.Semaphore(_LIVE_DECODE_LIMIT))
+
+
+async def _decode_and_keep(file_path: Path, generation: dict, algorithm: str,
+                           oshash: Optional[str]) -> Optional[str]:
+    """Decode one version of a file and keep its pHash in the catalog.
+
+    The hash is kept whatever a provider later says about it, and only if the
+    file is still the version that was decoded; otherwise nothing is returned,
+    because a hash of unknown content must not be sent or stored.
+    """
+    duration = await asyncio.to_thread(_measured_duration, file_path, generation)
+    async with _decode_limit():
+        try:
+            # Budget depends on the algorithm (F14): the stash-compatible
+            # sprite needs 25 sequential ffmpeg seeks (slow on NAS mounts).
+            phash = await asyncio.wait_for(compute_phash_ffmpeg(file_path, duration), timeout=PHASH_MATCH_TIMEOUT)
+        except asyncio.TimeoutError:
+            return None
+    if not phash or not await asyncio.to_thread(_is_version, file_path, generation):
+        return None
+    await asyncio.to_thread(catalog.save_phash, str(file_path), generation, phash, algorithm, oshash)
+    return phash
+
+
+async def _live_phash(file_path: Path, oshash: Optional[str]) -> Optional[str]:
+    """The pHash of the file as it is now, decoded at most once per version however
+    many requests ask. A caller that gives up leaves the decode running for the
+    others; it ends on its own time limit and its result is kept either way."""
+    try:
+        generation = await asyncio.to_thread(lambda: file_generation(file_path.stat()))
+    except OSError:
+        return None
+    algorithm = phash_algorithm()
+    key = (str(file_path), *generation.values(), algorithm)
+    decode = _phash_decodes.get(key)
+    if decode is None or decode.done() or decode.get_loop() is not asyncio.get_running_loop():
+        decode = asyncio.create_task(_decode_and_keep(file_path, generation, algorithm, oshash))
+        _phash_decodes[key] = decode
+        decode.add_done_callback(lambda finished: _phash_decodes.pop(key, None)
+                                 if _phash_decodes.get(key) is finished else None)
+    return await asyncio.shield(decode)
+
+
 # One StashDB fingerprint request can carry many files (F4).
 _FP_BATCH_SIZE = 40
+# A fingerprint lookup for one file waits this long for others to join it, so
+# hashes computed at nearly the same time cost one request, not one each. A
+# decode takes seconds; a quarter of one more is not felt.
+_FP_JOIN_SECONDS = 0.25
+ALGORITHM_OSHASH = "OSHASH"
+ALGORITHM_PHASH = "PHASH"
+
+
+class _FingerprintLookups:
+    """Fingerprint lookups for single files, sent together when they coincide.
+
+    Each caller hands in the hashes of one file and gets that file's scenes back.
+    Lookups made within ``_FP_JOIN_SECONDS`` of the first, up to one request's
+    worth, go to the provider as one batch. One that is alone is asked exactly
+    as before. A file the batch did not answer is asked alone, which reports its
+    own failure: not answered is never taken for not found.
+    """
+
+    def __init__(self):
+        self._waiting: list[tuple[dict, asyncio.Future]] = []
+        self._timer: Optional[asyncio.TimerHandle] = None
+        self._asking: set[asyncio.Task] = set()
+
+    async def scenes(self, sent: dict) -> list:
+        loop = asyncio.get_running_loop()
+        answer = loop.create_future()
+        self._waiting.append((sent, answer))
+        if len(self._waiting) >= _FP_BATCH_SIZE:
+            self._send()
+        elif self._timer is None:
+            self._timer = loop.call_later(_FP_JOIN_SECONDS, self._send)
+        return await answer
+
+    def _send(self) -> None:
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+        asked, self._waiting = self._waiting, []
+        if not asked:
+            return
+        asking = asyncio.create_task(self._answer(asked))
+        self._asking.add(asking)
+        asking.add_done_callback(self._asking.discard)
+
+    async def _answer(self, asked: list[tuple[dict, asyncio.Future]]) -> None:
+        try:
+            together = await self._ask_together([sent for sent, _answer in asked]) if len(asked) > 1 else None
+            for position, (sent, answer) in enumerate(asked):
+                if answer.done():
+                    continue   # its caller gave up
+                found = together[position] if together is not None else None
+                answer.set_result(found if found is not None else await self._ask_alone(sent))
+        except Exception as failure:
+            for _sent, answer in asked:
+                if not answer.done():
+                    answer.set_exception(failure)
+
+    @staticmethod
+    async def _ask_together(files: list[dict]) -> Optional[list]:
+        groups = [[{"algorithm": algorithm, "hash": value} for algorithm, value in sent.items()] for sent in files]
+        return await stashdb.find_by_fingerprints_batch(groups)
+
+    @staticmethod
+    async def _ask_alone(sent: dict) -> list:
+        return await stashdb.find_by_fingerprint(oshash=sent.get(ALGORITHM_OSHASH), phash=sent.get(ALGORITHM_PHASH))
+
+
+# One per event loop, like the decode limit above.
+_fingerprint_lookups_by_loop: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+
+
+def _fingerprint_lookups() -> _FingerprintLookups:
+    loop = asyncio.get_running_loop()
+    if loop not in _fingerprint_lookups_by_loop:
+        _fingerprint_lookups_by_loop[loop] = _FingerprintLookups()
+    return _fingerprint_lookups_by_loop[loop]
 # The match stream gives up when nothing arrives for this long. A pHash decode is
 # the slowest single step, so the wait outlasts its own limit (F14), and a
 # decode that starts announces itself, which restarts the wait.
@@ -2828,55 +3189,74 @@ _SSE_RESULT_TIMEOUT_S = PHASH_MATCH_TIMEOUT + _SSE_TIMEOUT_MARGIN_S
 _SSE_STAGE = "stage"
 
 
-async def _prefetch_stashdb_fingerprints(files: list[dict], refresh: bool) -> dict[int, dict]:
-    """F4: resolve the fingerprint tier for a whole match run in ⌈pending/40⌉
-    round-trips instead of one per file.
+def _known_fingerprints(file_data: dict) -> list[dict]:
+    """The fingerprints of one file that cost no decode: its OSHash, and a pHash
+    the scan or the catalog already holds. Reads the disk and the catalog, so it
+    runs off the event loop. Empty when the file is not there: the per-file path
+    refuses fingerprints for it too."""
+    path = Path(file_data.get("path", ""))
+    if not path.is_file():
+        return []
+    sent = file_data.get("oshash")
+    oshash = sent if isinstance(sent, str) and _OSHASH_FORMAT.fullmatch(sent) else compute_oshash(path)
+    phash = _cheap_phash(file_data, path)
+    return [{"algorithm": name, "hash": value}
+            for name, value in (("OSHASH", oshash), ("PHASH", phash)) if value]
 
-    Only cheaply-known fingerprints enter the batch (scan payload / catalog —
-    never live pHash computation); cache-hit files are skipped entirely (they
-    never reach the network). Returns ``{file_index: {"scenes": [...],
-    "searched": {algorithms}}}``: what was found and which fingerprints were
-    actually asked about, so a miss on the OSHash alone still leaves the pHash
-    to try (F14). A file the batch didn't answer — transport error, or a
-    response short of it — is absent and keeps the full per-file path.
+
+async def _fingerprint_answers(asked: list[tuple[int, list[dict]]]) -> dict[int, dict]:
+    """One provider round-trip for up to a batch of files: ``{file_index:
+    {"scenes", "searched"}}``. A file the provider did not answer — a transport
+    error, or a response short of it — is absent: not searched is not a miss."""
+    if not asked:
+        return {}
+    answered = await stashdb.find_by_fingerprints_batch([group for _index, group in asked])
+    if answered is None:
+        return {}
+    return {index: {"scenes": scenes, "searched": {fingerprint["algorithm"] for fingerprint in group},
+                    "sent": {fingerprint["algorithm"]: fingerprint["hash"] for fingerprint in group}}
+            for (index, group), scenes in zip(asked, answered) if scenes is not None}
+
+
+async def _stashdb_fingerprint_batches(files: list[dict], indices: list[int]):
+    """F4: resolve the fingerprint tier for many files in ⌈n/40⌉ round-trips,
+    handing each batch over as soon as it is answered.
+
+    Yields ``(file_indices, answers)`` once per round-trip: the files that batch
+    covered and what the provider said about them (see _fingerprint_answers).
+    Only cheaply-known fingerprints enter a batch, never a live decode. A file
+    that could not be prepared is covered without an answer and keeps the full
+    per-file path.
     """
+    covered: list[int] = []
+    asked: list[tuple[int, list[dict]]] = []
+    for index in indices:
+        covered.append(index)
+        try:
+            group = await asyncio.to_thread(_known_fingerprints, files[index])
+        except Exception as exc:
+            print(f"WARNING: fingerprint prefetch skipped {files[index].get('filename', '?')}: {exc!r}")
+            continue
+        if group:
+            asked.append((index, group))
+        if len(asked) == _FP_BATCH_SIZE:
+            yield covered, await _fingerprint_answers(asked)
+            covered, asked = [], []
+    if covered:
+        yield covered, await _fingerprint_answers(asked)
+
+
+async def _prefetch_stashdb_fingerprints(files: list[dict], refresh: bool) -> dict[int, dict]:
+    """Every fingerprint batch of a run, gathered: ``{file_index: answer}``. Files
+    with a remembered match are skipped; they never reach the network."""
     if not stashdb:
         return {}
-    pending: list[tuple[int, list[dict]]] = []
-    for i, f in enumerate(files):
-        try:
-            oshash = f.get("oshash")
-            if not refresh and oshash and _match_cache_lookup(oshash, f, "stashdb"):
-                continue
-            p = Path(f.get("path", ""))
-            if not p.is_file():
-                continue   # parity: the per-file path refuses fingerprints too
-            group: list[dict] = []
-            if isinstance(oshash, str) and re.fullmatch(r"[0-9a-f]{16}", oshash):
-                group.append({"algorithm": "OSHASH", "hash": oshash})
-            else:
-                oh = await asyncio.to_thread(compute_oshash, p)
-                if oh:
-                    group.append({"algorithm": "OSHASH", "hash": oh})
-            ph = _cheap_phash(f, p)
-            if ph:
-                group.append({"algorithm": "PHASH", "hash": ph})
-            if group:
-                pending.append((i, group))
-        except Exception as exc:
-            print(f"WARNING: fingerprint prefetch skipped {f.get('filename', '?')}: {exc!r}")
-    out: dict[int, dict] = {}
-    for start in range(0, len(pending), _FP_BATCH_SIZE):
-        chunk = pending[start:start + _FP_BATCH_SIZE]
-        res = await stashdb.find_by_fingerprints_batch([g for _, g in chunk])
-        if res is None:
-            continue   # transport error → these files use the per-file path
-        for (idx, group), scenes in zip(chunk, res):
-            if scenes is None:
-                continue   # not answered: not a miss
-            out[idx] = {"scenes": scenes,
-                        "searched": {fingerprint["algorithm"] for fingerprint in group}}
-    return out
+    indices = [index for index, file_data in enumerate(files)
+               if refresh or _cached_answer(file_data, "stashdb") is None]
+    answers: dict[int, dict] = {}
+    async for _covered, answered in _stashdb_fingerprint_batches(files, indices):
+        answers.update(answered)
+    return answers
 
 
 # A fingerprint hit says the provider has a scene sharing this file's hash. It
@@ -2889,15 +3269,53 @@ CONFLICT_DURATION = "duration"
 CONFLICT_DETAILS = "details"
 
 
-def _fingerprint_evidence(results: list, queried: set, file_data: dict,
+_HEX = 16
+
+
+def _as_hash(value) -> Optional[int]:
+    """A hex fingerprint as a number, or None for anything else."""
+    try:
+        return int(str(value), _HEX)
+    except ValueError:
+        return None
+
+
+def _matched_algorithms(sent: dict, stored: list[dict]) -> tuple[list[str], Optional[int]]:
+    """Which of the hashes ``sent`` the scene really holds, and how many bits lie
+    between the file's pHash and the nearest one it holds (None when either side
+    has none).
+
+    The provider returns a scene for any hash that matched without saying which.
+    An OSHash matches only when equal. A pHash matches within a distance the
+    provider configures, so an equal one certainly matched; a near one matched
+    for certain only when no OSHash did. Empty when the provider listed no
+    fingerprints for the scene: then it is simply not known.
+    """
+    held = {algorithm: {number for number in (_as_hash(item.get("hash")) for item in stored
+                                              if item.get("algorithm") == algorithm) if number is not None}
+            for algorithm in (ALGORITHM_OSHASH, ALGORITHM_PHASH)}
+    oshash, phash = _as_hash(sent.get(ALGORITHM_OSHASH)), _as_hash(sent.get(ALGORITHM_PHASH))
+    on_oshash = oshash is not None and oshash in held[ALGORITHM_OSHASH]
+    can_compare = phash is not None and bool(held[ALGORITHM_PHASH])
+    distance = min(bin(phash ^ other).count("1") for other in held[ALGORITHM_PHASH]) if can_compare else None
+    on_phash = distance == 0 or (distance is not None and not on_oshash)
+    matched = [name for name, hit in ((ALGORITHM_OSHASH, on_oshash), (ALGORITHM_PHASH, on_phash)) if hit]
+    return matched, distance
+
+
+def _fingerprint_evidence(results: list, sent: dict, file_data: dict,
                           scene: dict, score) -> dict:
     """What a fingerprint hit actually rests on, so nothing has to be assumed.
 
-    ``queried``: the algorithms sent; the provider does not say which one hit.
+    ``sent``: the hashes asked about, by algorithm.
+    ``queried``: those algorithms. ``matched``: the ones the chosen scene really
+    holds, and ``phash_distance`` how near its pHash is (see _matched_algorithms).
     ``candidates``: distinct scenes returned; more than one is ambiguous.
-    ``conflicts``: evidence against the first scene: its duration clearly differs
+    ``conflicts``: evidence against the chosen scene: its duration clearly differs
     from the file's, or the file's details mostly disagree with it.
     """
+    chosen = next((result for result in results if result.id == scene.get("id")), None)
+    matched, phash_distance = _matched_algorithms(sent, chosen.fingerprints if chosen else [])
     conflicts = []
     file_seconds = file_data.get("duration_seconds")
     scene_seconds = scene.get("duration")
@@ -2907,7 +3325,9 @@ def _fingerprint_evidence(results: list, queried: set, file_data: dict,
     if score.coverage >= _DETAILS_CONFLICT_COVERAGE and score.agreement < _DETAILS_CONFLICT_AGREEMENT:
         conflicts.append(CONFLICT_DETAILS)
     return {
-        "queried": sorted(queried),
+        "queried": sorted(sent),
+        "matched": matched,
+        "phash_distance": phash_distance,
         "candidates": len({result.id for result in results}),
         "conflicts": conflicts,
     }
@@ -2928,122 +3348,143 @@ async def _match_one_stashdb(file_data: dict, sem: asyncio.Semaphore,
     async with sem:
         no_match = {"original": file_data, "match": None, "confidence": 0, "alternatives": []}
 
+        # ── 0. The scene this file is already recorded as ─────────────
+        recorded_id = _recorded_scene_id(file_data, "stashdb")
+        if recorded_id:
+            try:
+                recorded = await stashdb.find_scene_by_id(recorded_id)
+            except Exception as failure:
+                # The provider could not be asked: match the usual way, which reports it.
+                print(f"WARNING: StashDB scene lookup failed: {provider_budget.describe(failure)}")
+                recorded = None
+            if recorded:
+                return _match_recorded_scene(file_data, _stashdb_scene_to_dict(recorded))
+
         # ── 1. Fingerprint search (highest accuracy) ──────────────────
         file_path = Path(file_data.get("path", ""))
         searched = prefetched["searched"] if prefetched is not None else set()
         fp_results = prefetched["scenes"] if prefetched is not None else None
-        queried = set(searched)
-        if not fp_results and "PHASH" not in searched and file_path.is_file():
+        # The hashes asked about, by algorithm; a batch that did not say which
+        # hashes it sent leaves only the algorithms known.
+        sent = dict((prefetched or {}).get("sent") or dict.fromkeys(searched))
+        if not fp_results and "PHASH" not in searched and await asyncio.to_thread(file_path.is_file):
             # OSHash reads the file head+tail (blocking disk I/O); run it in a
             # worker thread so a slow NAS read doesn't stall the event loop.
             # Not asked again when the batch already searched it.
             oshash = (None if "OSHASH" in searched
                       else await asyncio.to_thread(compute_oshash, file_path))
-            # pHash reuse (F3): scan payload → catalog → live compute.
-            phash = _cheap_phash(file_data, file_path)
+            # pHash reuse (F3): scan payload → catalog → live compute, which
+            # keeps what it made so no later pass decodes this version again.
+            phash = await asyncio.to_thread(_cheap_phash, file_data, file_path)
             if phash is None:
                 if on_decode:
                     on_decode()
-                # pHash computation is CPU-heavy; cap the live fallback.
-                try:
-                    # Budget depends on the algorithm (F14): the stash-compatible
-                    # sprite needs 25 sequential ffmpeg seeks (slow on NAS mounts).
-                    phash = await asyncio.wait_for(
-                        compute_phash_ffmpeg(file_path), timeout=PHASH_MATCH_TIMEOUT)
-                except asyncio.TimeoutError:
-                    phash = None
+                sent_oshash = file_data.get("oshash")
+                known_oshash = oshash or (sent_oshash if isinstance(sent_oshash, str)
+                                          and _OSHASH_FORMAT.fullmatch(sent_oshash) else None)
+                phash = await _live_phash(file_path, known_oshash)
 
             if oshash or phash:
-                fp_results = await stashdb.find_by_fingerprint(oshash=oshash, phash=phash)
-                queried = {name for name, value in (("OSHASH", oshash), ("PHASH", phash)) if value}
+                sent = {name: value for name, value in ((ALGORITHM_OSHASH, oshash), (ALGORITHM_PHASH, phash))
+                        if value}
+                fp_results = await _fingerprint_lookups().scenes(sent)
 
         if fp_results:
-            best = fp_results[0]
-            scene_dict = _stashdb_scene_to_dict(best)
-            ms = score_match(file_data, scene_dict, alias_resolver=_alias_lookup,
-                                      site_resolver=_site_lookup)
-            alts = _dedup_alternatives(
-                [_stashdb_scene_to_dict(s) for s in fp_results[1:5]],
-                scene_dict,
-            )
-            # Register the matched studio so the site autocomplete is
-            # populated for StashDB users too (parity with TPDB, F7).
-            _add_known_site(scene_dict.get("site") or "", scene_dict.get("network") or "")
-            evidence = _fingerprint_evidence(fp_results, queried, file_data, scene_dict, ms)
+            # Several scenes can share a fingerprint: the file's details order them.
+            ranking = rank_candidates(file_data, [_stashdb_scene_to_dict(s) for s in fp_results],
+                                      alias_resolver=_alias_lookup, site_resolver=_site_lookup,
+                                      identified=True)
+            result = _ranked_match(file_data, ranking, RETRIEVED_BY_FINGERPRINT)
+            evidence = _fingerprint_evidence(fp_results, sent, file_data,
+                                             ranking.best.scene, ranking.best.score)
             # Only a single hit that nothing contradicts is lifted to the floor;
             # otherwise the details' own agreement is all the score says.
             unresolved = evidence["candidates"] > 1 or evidence["conflicts"]
             floor = 0.0 if unresolved else _FINGERPRINT_FLOOR
-            return {
-                "original": file_data,
-                "match": scene_dict,
-                "confidence": round(max(ms.agreement * 100, floor), 1),
-                "coverage": round(ms.coverage, 3),
-                "match_fields": ms.fields,
-                "alternatives": alts,
-                "match_method": "fingerprint",
-                "fingerprint": evidence,
-            }
+            return {**result, "confidence": max(result["confidence"], floor),
+                    "match_method": "fingerprint", "fingerprint": evidence}
 
         # ── 2. Resolve search title/site ──────────────────────────────
         # The detector now extracts site/title/date for "Studio - Title (Date)"
         # filenames too (D4 consolidation), so we just read its output and fall
         # back to the junk-stripped normalized name when there's no scene title.
         parsed_site  = file_data.get("site")
-        parsed_title = (
-            file_data.get("scene_title")
-            or file_data.get("normalized_name")
-            or file_data.get("clean_name", "")
-        )
+        parsed_title = _search_text(file_data)
 
         # Build an enriched copy of file_data for cascade scoring
         scoring_data = dict(file_data)
-        if parsed_title:
+        if parsed_title and not scoring_data.get("scene_title"):
             scoring_data["scene_title"] = parsed_title
 
-        # ── 3. Primary search: title + studio ────────────────────────
+        # ── 3. Search: the title and one clue, then the title alone ──
+        # Every extra word narrows a StashDB search, so a wrong performer or
+        # studio hides the scene: one clue goes with the title, the studio if
+        # there is one, and it is dropped once when nothing good comes back.
         performer = (file_data.get("performers") or [""])[0]
-        results = await stashdb.search_scene(
-            query=parsed_title,
-            performer=performer,
-            studio=parsed_site,
+        if _perf_normalize(performer) in _perf_normalize(parsed_title):
+            performer = ""
+        clue = {"studio": parsed_site} if parsed_site else {"performer": performer} if performer else {}
+        ranking = await _search_then_broaden(
+            scoring_data, stashdb,
+            lambda: stashdb.search_scene(query=parsed_title, **clue),
+            (lambda: stashdb.search_scene(query=parsed_title)) if clue else None,
+            _stashdb_scene_to_dict,
         )
 
-        # ── 4. Secondary search: title only (if primary returned nothing) ──
-        if not results and parsed_site:
-            results = await stashdb.search_scene(query=parsed_title)
-
-        if not results:
+        if not ranking.candidates:
             # F15: distinguish "provider call failed" (auth/rate_limit/network)
             # from "scene not in database" — the UI renders these differently.
             if stashdb.last_error:
                 no_match["lookup_error"] = stashdb.last_error
             return no_match
 
-        results_dicts = [_stashdb_scene_to_dict(s) for s in results[:5]]
+        # rank_candidates() includes the title-only fallback (review item D2),
+        # so sparse/title-only files are handled here for both providers.
+        if not ranking.accepted:
+            return _unmatched_with_suggestions(file_data, ranking, stashdb.last_error)
+        return _ranked_match(file_data, ranking, RETRIEVED_BY_SEARCH)
 
-        # ── 5. Score with enriched metadata ─────────────────────────
-        # find_best_match() now includes the title-only fallback internally
-        # (review item D2), so sparse/title-only files are handled here for both
-        # StashDB and TPDB — no endpoint-specific fallback copy needed.
-        best_result = find_best_match(scoring_data, results_dicts,
-                                      alias_resolver=_alias_lookup,
-                                      site_resolver=_site_lookup)
-        if best_result:
-            best_match, ms = best_result
-            # Register the matched studio for the site autocomplete (parity with
-            # TPDB, F7) — same helper the TPDB path uses; skips empty names.
-            _add_known_site(best_match.get("site") or "", best_match.get("network") or "")
-            return {
-                "original": file_data,
-                "match": best_match,
-                "confidence": round(ms.agreement * 100, 1),
-                "coverage": round(ms.coverage, 3),
-                "match_fields": ms.fields,
-                "alternatives": _dedup_alternatives(results_dicts, best_match),
-            }
 
-        return no_match
+# Trial, both off by default: what else TPDB is told with a file's name. The
+# year narrows its answer. The OSHash lets it recognise the file itself; it is
+# one more thing leaving this machine, so it is sent only when asked for. A path
+# is never sent: the name is the file's own, without its folders.
+_TPDB_SEND_YEAR: bool = os.getenv("AMM_TPDB_SEND_YEAR", "0") == "1"
+_TPDB_SEND_HASH: bool = os.getenv("AMM_TPDB_SEND_HASH", "0") == "1"
+_ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
+def _release_year(file_data: dict) -> Optional[int]:
+    """The year of the file's release date, when it has a whole, real one. A bare
+    year found in a title is not reliable enough to narrow a lookup by."""
+    written = str(file_data.get("release_date") or "")
+    if not _ISO_DATE.fullmatch(written):
+        return None
+    try:
+        return date.fromisoformat(written).year
+    except ValueError:
+        return None
+
+
+def _tpdb_hints(file_data: dict) -> dict:
+    """What goes to TPDB beside the file's name, as the switches allow."""
+    sent_hash = file_data.get("oshash")
+    is_oshash = isinstance(sent_hash, str) and bool(_OSHASH_FORMAT.fullmatch(sent_hash))
+    hints = {"year": _release_year(file_data) if _TPDB_SEND_YEAR else None,
+             "oshash": sent_hash if _TPDB_SEND_HASH and is_oshash else None}
+    return {name: value for name, value in hints.items() if value}
+
+
+async def _tpdb_parse(filename: str, file_data: dict) -> list:
+    """TPDB's scenes for a file name. A hint that finds nothing is dropped and the
+    name asked about alone, so a year or a hash TPDB does not hold never costs
+    the match. A provider that could not be reached is not asked a second time."""
+    hints = _tpdb_hints(file_data)
+    parsed = await tpdb.parse_filename(filename, **hints)
+    was_answered = tpdb.last_error in (None, provider_budget.ERROR_REJECTED)
+    if parsed or not hints or not was_answered:
+        return parsed
+    return await tpdb.parse_filename(filename)
 
 
 async def _match_one_tpdb(file_data: dict, sem: asyncio.Semaphore, auto_match: bool) -> dict:
@@ -3055,53 +3496,36 @@ async def _match_one_tpdb(file_data: dict, sem: asyncio.Semaphore, auto_match: b
     async with sem:
         filename = file_data.get("filename", "")
 
-        # Try automatic matching via filename parsing
-        if auto_match:
-            auto = await tpdb.parse_filename(filename)
-            if auto:
-                net = auto.network or ""
-                _add_known_site(auto.site, net)
-                # One scene-dict builder for every TPDB path (F4) — so description
-                # + source ride along automatically and can't drift from the shape
-                # the search path / lookup endpoint produce.
-                scene_dict = _tpdb_scene_to_dict(auto)
-                ms = score_match(file_data, scene_dict, alias_resolver=_alias_lookup,
-                                      site_resolver=_site_lookup)
-                return {
-                    "original": file_data,
-                    "match": scene_dict,
-                    "confidence": round(ms.agreement * 100, 1),
-                    "coverage": round(ms.coverage, 3),
-                    "match_fields": ms.fields,
-                    "alternatives": [],
-                }
+        # The scene this file is already recorded as. A failed lookup returns
+        # nothing and the file is matched the usual way, which reports the failure.
+        recorded_id = _recorded_scene_id(file_data, "tpdb")
+        recorded = await tpdb.get_scene(recorded_id) if recorded_id else None
+        if recorded and recorded.title:
+            return _match_recorded_scene(file_data, _tpdb_scene_to_dict(recorded))
 
-        # Fallback to search. Prefer the parsed scene title; otherwise use the
-        # junk-stripped normalized name (D4) before the raw clean name.
-        search_query = (
-            file_data.get("scene_title")
-            or file_data.get("normalized_name")
-            or file_data.get("clean_name", "")
-        )
+        # Try automatic matching via filename parsing. TPDB's parser is the
+        # evidence here, so its strongest candidate is suggested whatever it scores.
+        parsed = await _tpdb_parse(filename, file_data) if auto_match else []
+        if parsed:
+            ranking = rank_candidates(file_data, [_tpdb_scene_to_dict(s) for s in parsed],
+                                      alias_resolver=_alias_lookup, site_resolver=_site_lookup)
+            return _ranked_match(file_data, ranking, RETRIEVED_BY_PARSE)
+
+        # Fallback to search, within the studio the name gives; a studio read
+        # wrongly hides the scene, so it is dropped once when nothing good comes back.
+        search_query = _search_text(file_data)
         site_filter  = file_data.get("site")
-        search_results = await tpdb.search_scene(query=search_query, site=site_filter)
+        ranking = await _search_then_broaden(
+            file_data, tpdb,
+            lambda: tpdb.search_scene(query=search_query, site=site_filter),
+            (lambda: tpdb.search_scene(query=search_query)) if site_filter else None,
+            _tpdb_scene_to_dict,
+        )
 
-        if search_results:
-            results_dicts = [_tpdb_scene_to_dict(s) for s in search_results[:5]]
-            best_result = find_best_match(file_data, results_dicts,
-                                          alias_resolver=_alias_lookup,
-                                      site_resolver=_site_lookup)
-            if best_result:
-                best_match, ms = best_result
-                return {
-                    "original": file_data,
-                    "match": best_match,
-                    "confidence": round(ms.agreement * 100, 1),
-                    "coverage": round(ms.coverage, 3),
-                    "match_fields": ms.fields,
-                    "alternatives": _dedup_alternatives(results_dicts, best_match),
-                }
-            return {"original": file_data, "match": None, "confidence": 0, "alternatives": results_dicts}
+        if ranking.candidates:
+            if not ranking.accepted:
+                return _unmatched_with_suggestions(file_data, ranking, tpdb.last_error)
+            return _ranked_match(file_data, ranking, RETRIEVED_BY_SEARCH)
 
         # F15: no results at all — if the provider call itself failed, say so
         # instead of letting it masquerade as "scene not in database".
@@ -3109,6 +3533,62 @@ async def _match_one_tpdb(file_data: dict, sem: asyncio.Semaphore, auto_match: b
         if tpdb.last_error:
             no_match["lookup_error"] = tpdb.last_error
         return no_match
+
+
+def _cached_answer(file_data: dict, source: str) -> Optional[dict]:
+    """The remembered match for this file, ready to return, or None."""
+    oshash = file_data.get("oshash")
+    cached = _match_cache_lookup(oshash, file_data, source) if oshash else None
+    return None if cached is None else _apply_field_choices(cached, source)
+
+
+def _second_source_for(first: str) -> Optional[str]:
+    """The provider to ask after ``first`` found nothing: the other one, when the
+    user turned that on and has it configured; otherwise None. Read once per
+    match run, not per file."""
+    if _load_settings().get(SECOND_SOURCE) is not True:
+        return None
+    other = next(name for name in _PROVIDERS if name != first)
+    return other if {"tpdb": tpdb, "stashdb": stashdb}[other] else None
+
+
+def _scenes_of_both(*lists: list) -> list:
+    """The scenes two sources offer, each once, no more than a card shows."""
+    seen: set = set()
+    both = []
+    for scene in (scene for scenes in lists for scene in scenes or []):
+        identity = (scene.get("source"), scene.get("id"))
+        if identity not in seen:
+            seen.add(identity)
+            both.append(scene)
+    return both[:1 + _SHOWN_ALTERNATIVES_MAX]
+
+
+async def _ask_second_source(first: dict, file_data: dict, other: Optional[str], sem: asyncio.Semaphore,
+                             refresh: bool, updates: dict, on_decode=None) -> dict:
+    """Ask the second source about a file the chosen one could not resolve.
+
+    Only a genuine miss is passed on: a match stands, and a lookup that failed
+    is to be retried, not papered over. What the second source finds becomes the
+    row's match, marked as its own, with the first source's closest scenes still
+    beside it so both can be compared. Field locks apply to it as to any match.
+    """
+    if other is None or first.get("match") or first.get("lookup_error"):
+        return first
+
+    async def ask() -> dict:
+        found = (await _match_one_stashdb(file_data, sem, None, on_decode) if other == "stashdb"
+                 else await _match_one_tpdb(file_data, sem, True))
+        matched = bool(found.get("match"))
+        _count_second_source(SECOND_SOURCE_ASKED, *([SECOND_SOURCE_MATCHED] if matched else []))
+        return {**found, SECOND_SOURCE: {"asked": other, "found": True}} if matched else found
+
+    second = await _cached_match(file_data, ask, refresh, other, updates)
+    if second.get("match"):
+        return {**second, "alternatives": _scenes_of_both(second.get("alternatives"), first.get("alternatives"))}
+    asked = {"asked": other, "found": False, "error": second.get("lookup_error")}
+    return {**first, SECOND_SOURCE: asked,
+            "alternatives": _scenes_of_both(first.get("alternatives"), second.get("alternatives"))}
 
 
 async def _cached_match(file_data: dict, do_match, refresh: bool, source: str,
@@ -3120,10 +3600,9 @@ async def _cached_match(file_data: dict, do_match, refresh: bool, source: str,
     queued in ``updates`` for a single batched write by the caller.
     """
     oshash = file_data.get("oshash")
-    if not refresh and oshash:
-        cached = _match_cache_lookup(oshash, file_data, source)
-        if cached is not None:
-            return _apply_field_choices(cached, source)
+    cached = None if refresh else _cached_answer(file_data, source)
+    if cached is not None:
+        return cached
     result = await do_match()
     if oshash and isinstance(result, dict) and result.get("match"):
         updates[oshash] = _make_cache_entry(
@@ -3133,6 +3612,10 @@ async def _cached_match(file_data: dict, do_match, refresh: bool, source: str,
             match_fields=result.get("match_fields"),
             alternatives=result.get("alternatives"),
             fingerprint=result.get("fingerprint"),
+            review_reasons=result.get("review_reasons"),
+            ranking=result.get("ranking"),
+            evidence=_match_evidence(file_data),
+            second_source=bool(result.get(SECOND_SOURCE)),
         )
         _compare_with_decision(result, source, _match_cache_store.get_key(oshash))
     return _apply_field_choices(result, source) if isinstance(result, dict) else result
@@ -3210,12 +3693,15 @@ async def match_scenes(req: MatchRequest):
         # F4: one batched fingerprint query for the whole run; per-file tasks
         # receive their slice (or None on batch failure → per-file fallback).
         prefetched = await _prefetch_stashdb_fingerprints(req.files, req.refresh)
-        matched_files = await asyncio.gather(*[
-            _cached_match(f, lambda f=f, i=i: _match_one_stashdb(f, sem, prefetched.get(i)),
-                          req.refresh, "stashdb", cache_updates)
-            for i, f in enumerate(req.files)
-        ])
-        _match_cache_flush(cache_updates)
+        other = _second_source_for("stashdb")
+
+        async def _one_stashdb(index: int, file_data: dict) -> dict:
+            first = await _cached_match(file_data, lambda: _match_one_stashdb(file_data, sem, prefetched.get(index)),
+                                        req.refresh, "stashdb", cache_updates)
+            return await _ask_second_source(first, file_data, other, sem, req.refresh, cache_updates)
+
+        matched_files = await asyncio.gather(*[_one_stashdb(i, f) for i, f in enumerate(req.files)])
+        await asyncio.to_thread(_match_cache_flush, cache_updates)
         return {"matches": list(matched_files)}
 
     # ── TPDB path ─────────────────────────────────────────────────────
@@ -3229,12 +3715,15 @@ async def match_scenes(req: MatchRequest):
     sem = asyncio.Semaphore(5)
 
     # Run all matches concurrently (cache-wrapped), preserving original order
-    matched_files = await asyncio.gather(*[
-        _cached_match(f, lambda f=f: _match_one_tpdb(f, sem, req.auto_match),
-                      req.refresh, "tpdb", cache_updates)
-        for f in req.files
-    ])
-    _match_cache_flush(cache_updates)
+    other = _second_source_for("tpdb")
+
+    async def _one_tpdb(file_data: dict) -> dict:
+        first = await _cached_match(file_data, lambda: _match_one_tpdb(file_data, sem, req.auto_match),
+                                    req.refresh, "tpdb", cache_updates)
+        return await _ask_second_source(first, file_data, other, sem, req.refresh, cache_updates)
+
+    matched_files = await asyncio.gather(*[_one_tpdb(f) for f in req.files])
+    await asyncio.to_thread(_match_cache_flush, cache_updates)
     return {"matches": list(matched_files)}
 
 
@@ -3322,20 +3811,22 @@ async def match_stream(request: Request, session_id: str = Query(...)):
     q: asyncio.Queue = asyncio.Queue()
     cache_updates: dict = {}   # batched cache writes, flushed when the stream ends
 
+    source = "stashdb" if use_stashdb else "tpdb"
+    second_source = _second_source_for(source)
+    tasks: list[asyncio.Task] = []
+
     async def _match_one_sse(idx: int, file_data: dict,
                              prefetched: Optional[dict] = None) -> None:
         result = {"original": file_data, "match": None, "confidence": 0, "alternatives": []}
         # The pHash decode is the slow step: say so, and keep the stream alive.
         announce_decode = lambda: q.put_nowait((_SSE_STAGE, idx, file_data.get("filename", "")))
+        do_match = ((lambda: _match_one_stashdb(file_data, sem, prefetched, announce_decode)) if use_stashdb
+                    else (lambda: _match_one_tpdb(file_data, sem, auto_match)))
         try:
-            if use_stashdb:
-                result = await _cached_match(
-                    file_data, lambda: _match_one_stashdb(file_data, sem, prefetched, announce_decode),
-                    req.refresh, "stashdb", cache_updates)
-            else:
-                result = await _cached_match(
-                    file_data, lambda: _match_one_tpdb(file_data, sem, auto_match),
-                    req.refresh, "tpdb", cache_updates)
+            # The cache was already asked once for the whole run (_start_matching).
+            result = await _cached_match(file_data, do_match, True, source, cache_updates)
+            result = await _ask_second_source(result, file_data, second_source, sem, req.refresh,
+                                              cache_updates, announce_decode)
         except Exception as exc:
             # F15: never silently downgrade a crash to "No match found" — tag
             # the row so the UI says the lookup errored, and log server-side.
@@ -3344,25 +3835,52 @@ async def match_stream(request: Request, session_id: str = Query(...)):
 
         await q.put((idx, result))
 
-    async def _event_stream():
-        # F4: one batched fingerprint query up-front (⌈pending/40⌉ round-trips)
-        # so the per-file tasks below skip their individual fingerprint calls.
-        # Defensive: a prefetch crash must never kill the stream — files just
-        # fall back to the per-file path.
-        prefetched: dict[int, dict] = {}
+    def _start(idx: int, prefetched: Optional[dict] = None) -> None:
+        tasks.append(asyncio.create_task(_match_one_sse(idx, files[idx], prefetched)))
+
+    def _remembered() -> dict[int, dict]:
+        if req.refresh:
+            return {}
+        answers = ((idx, _cached_answer(file_data, source)) for idx, file_data in enumerate(files))
+        return {idx: answer for idx, answer in answers if answer is not None}
+
+    async def _start_matching() -> None:
+        """Get every file's work under way without holding any of it back.
+
+        Remembered matches go out at once. For StashDB the rest start batch by
+        batch, as each fingerprint round-trip (F4) is answered, so the first
+        results do not wait for the last batch. A batch that fails never kills
+        the stream: whatever it did not start takes the per-file path.
+        """
+        try:
+            remembered = await asyncio.to_thread(_remembered)
+        except Exception as exc:
+            print(f"WARNING: match cache could not be read: {exc!r}")
+            remembered = {}
+        for idx, answer in remembered.items():
+            q.put_nowait((idx, answer))
+        waiting = [idx for idx in range(total) if idx not in remembered]
+        started: set[int] = set()
         if use_stashdb:
             try:
-                prefetched = await _prefetch_stashdb_fingerprints(files, req.refresh)
+                async for covered, answers in _stashdb_fingerprint_batches(files, waiting):
+                    for idx in covered:
+                        _start(idx, answers.get(idx))
+                    started.update(covered)
             except Exception as exc:
                 print(f"WARNING: fingerprint prefetch failed: {exc!r}")
+        for idx in waiting:
+            if idx not in started:
+                _start(idx)
 
-        # Kick off all match tasks concurrently (semaphore limits parallelism)
-        tasks = [asyncio.create_task(_match_one_sse(i, f, prefetched.get(i)))
-                 for i, f in enumerate(files)]
+    async def _event_stream():
+        starting = asyncio.create_task(_start_matching())
+        tasks.append(starting)
 
         # Ordered slots so we can reconstruct the final list client-side
         ordered: list[dict | None] = [None] * total
         done_count = 0
+        saved = False
 
         try:
             while done_count < total:
@@ -3401,11 +3919,22 @@ async def match_stream(request: Request, session_id: str = Query(...)):
                 yield f"event: result\ndata: {res_payload}\n\n"
 
             matched_count = sum(1 for r in ordered if r and r.get("match"))
+            # One write for the whole run. It serializes the whole match cache
+            # (about 100 ms at 10,000 entries), so it runs off the event loop,
+            # and before "done" so the next run finds what this one matched.
+            await asyncio.to_thread(_match_cache_flush, cache_updates)
+            saved = True
             done_payload = json.dumps({"matched": matched_count, "total": total})
             yield f"event: done\ndata: {done_payload}\n\n"
         finally:
-            # Persist whatever matched (even on disconnect/timeout) in one write.
-            _match_cache_flush(cache_updates)
+            # A reader that stops early (a closed tab, a cancelled request) must
+            # not leave batches being asked for or files being matched.
+            for unfinished in tasks:
+                unfinished.cancel()
+            # A run cut short still keeps what it matched. Nothing may be awaited
+            # while a stream is being torn down, so this one write stays here.
+            if not saved:
+                _match_cache_flush(cache_updates)
 
     return StreamingResponse(
         _event_stream(),
@@ -3814,7 +4343,10 @@ async def _perform_rename(req: RenameRequest, background_tasks: BackgroundTasks,
             # cache (only when a real scene was attached). oshash is content-
             # stable, so the confirmation still hits after the move/rename.
             oshash = file_data.get("oshash")
-            if oshash and scene_data.get("title"):
+            # A disputed suggestion nobody decided on is renamed as asked, but it is
+            # not a confirmation: nothing is learned from it or contributed.
+            undecided = bool(operation.get("disputed"))
+            if oshash and scene_data.get("title") and not undecided:
                 confirm_updates[oshash] = _make_cache_entry(
                     scene_data,
                     scene_data.get("source") or file_data.get("datasource") or "tpdb",
@@ -3843,7 +4375,9 @@ async def _perform_rename(req: RenameRequest, background_tasks: BackgroundTasks,
             cat = {
                 "oshash":     oshash,
                 "scene_id":   scene_data.get("id"),
-                "source":     file_data.get("datasource"),
+                # The provider the scene itself came from: its id means nothing
+                # without it, and a scanned file does not say which was asked.
+                "source":     scene_data.get("source") or file_data.get("datasource"),
                 "confidence": (file_data.get("confidence") or None),
                 "confirmed":  bool(scene_data.get("title")),
                 # Rename action — Phase 2 uses it to decide whether the OLD
@@ -3887,7 +4421,7 @@ async def _perform_rename(req: RenameRequest, background_tasks: BackgroundTasks,
         await asyncio.to_thread(store.set_state,
                                 [item for _, item in embed_items.values()], STATE_EMBEDDING)
     if confirm_updates:
-        _match_cache_flush(confirm_updates)
+        await asyncio.to_thread(_match_cache_flush, confirm_updates)
     if alias_learn_jobs:
         # Fire-and-forget: capped TPDB lookups, silently off without a key (F12).
         background_tasks.add_task(_learn_aliases, alias_learn_jobs)
@@ -3993,7 +4527,8 @@ def _clear_global_tags_args(file_path: Path) -> list[str]:
         probe = subprocess.run(
             [ffprobe_path(), *LOCAL_INPUT_ONLY, "-v", "error", "-show_entries", "format_tags",
              "-of", "json", str(file_path)],
-            capture_output=True, text=True, timeout=_TAG_PROBE_TIMEOUT_S, check=True)
+            capture_output=True, text=True, timeout=_TAG_PROBE_TIMEOUT_S, check=True,
+            pass_fds=inherited_descriptors([file_path]))
         tag_names = json.loads(probe.stdout).get("format", {}).get("tags", {})
     except (OSError, subprocess.SubprocessError, ValueError):
         return ["-map_metadata", "-1"]
@@ -4163,7 +4698,8 @@ def _container_write_problem(file_path: Path) -> Optional[str]:
         probe = subprocess.run(
             [ffprobe_path(), *LOCAL_INPUT_ONLY, "-v", "error", "-show_entries", "format=format_name",
              "-of", "json", str(file_path)],
-            capture_output=True, text=True, timeout=_STREAM_PROBE_TIMEOUT_S, check=True)
+            capture_output=True, text=True, timeout=_STREAM_PROBE_TIMEOUT_S, check=True,
+            pass_fds=inherited_descriptors([file_path]))
         format_name = json.loads(probe.stdout).get("format", {}).get("format_name")
     except (OSError, subprocess.SubprocessError, ValueError):
         format_name = None
@@ -4176,7 +4712,8 @@ def _read_stream_inventory(file_path: Path) -> Optional[dict]:
         probe = subprocess.run(
             [ffprobe_path(), *LOCAL_INPUT_ONLY, "-v", "error", "-show_streams", "-show_chapters",
              "-of", "json", str(file_path)],
-            capture_output=True, text=True, timeout=_STREAM_PROBE_TIMEOUT_S, check=True)
+            capture_output=True, text=True, timeout=_STREAM_PROBE_TIMEOUT_S, check=True,
+            pass_fds=inherited_descriptors([file_path]))
         summary = summarize_streams(json.loads(probe.stdout))
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
@@ -4747,8 +5284,18 @@ _FAILED_LOGIN_DELAY_S = 1.0   # slows guessing; the event loop stays free
 _FAILED_LOGIN_LIMIT = 10
 _FAILED_LOGIN_WINDOW_S = 600
 _TOO_MANY_LOGINS_STATUS = 429
+_WRONG_PASSWORD_STATUS = 403
+_WEAK_PASSWORD_STATUS = 400
+_NO_PASSWORD_LOGIN_STATUS = 404
 _WRONG_TOKEN_MESSAGE = "Wrong access token"
 _TOO_MANY_LOGINS_MESSAGE = "Too many wrong access tokens. Wait a few minutes before trying again."
+_WRONG_PASSWORD_MESSAGE = "That is not the password."
+_TOO_MANY_PASSWORDS_MESSAGE = "Too many wrong passwords. Try again in {seconds} seconds."
+_NO_PASSWORD_LOGIN_MESSAGE = "This server does not sign in with a password."
+# Far above login.MAX_LENGTH, so the policy is what answers a long password, and
+# far below anything worth hashing.
+_MAX_CREDENTIAL_FIELD = 1024
+PASSWORD_PATH = "/api/password"
 _failed_logins: dict[str, list[float]] = {}
 
 
@@ -4759,27 +5306,90 @@ def _recent_failed_logins(client: str, now: float) -> list[float]:
 
 
 class SessionRequest(BaseModel):
-    token: str
+    token: str = Field(default="", max_length=_MAX_CREDENTIAL_FIELD)
+    password: str = Field(default="", max_length=_MAX_CREDENTIAL_FIELD)
+    # Off: the cookie ends with the browser, for a device that isn't the user's own.
+    keep: bool = True
 
 
-@app.post(SESSION_PATH, status_code=204)
-async def create_session(req: SessionRequest, request: Request, response: Response):
-    """Exchange AMM_API_TOKEN for an HttpOnly cookie, so page code never holds it."""
-    if not _api_guard.token:
-        return
-    client = request.client.host if request.client else ""
+class PasswordChangeRequest(BaseModel):
+    current: str = Field(max_length=_MAX_CREDENTIAL_FIELD)
+    new: str = Field(max_length=_MAX_CREDENTIAL_FIELD)
+
+
+@app.get(SESSION_PATH)
+async def session_requirements():
+    """What the page has to ask for before it may use the API, if anything."""
+    return {"sign_in": _api_guard.sign_in_mode(), "password_min_length": login.MIN_LENGTH}
+
+
+def _client_address(request: Request) -> str:
+    return request.client.host if request.client else ""
+
+
+async def _check_token(token: str, request: Request) -> None:
+    client = _client_address(request)
     failures = _recent_failed_logins(client, _time.time())
     if len(failures) >= _FAILED_LOGIN_LIMIT:
         raise HTTPException(status_code=_TOO_MANY_LOGINS_STATUS, detail=_TOO_MANY_LOGINS_MESSAGE)
-    if not _api_guard.token_matches(req.token):
+    if not _api_guard.token_matches(token):
         failures.append(_time.time())
         await asyncio.sleep(_FAILED_LOGIN_DELAY_S)
         raise HTTPException(status_code=401, detail=_WRONG_TOKEN_MESSAGE)
+
+
+def _too_many_passwords(refusal: login.TooManyAttempts) -> HTTPException:
+    return HTTPException(status_code=_TOO_MANY_LOGINS_STATUS,
+                         detail=_TOO_MANY_PASSWORDS_MESSAGE.format(seconds=refusal.seconds_left))
+
+
+async def _check_password(password: str, request: Request) -> None:
+    try:
+        # scrypt takes ~0.1 s of CPU, which belongs on a worker thread.
+        await asyncio.to_thread(_login.verify, password, _client_address(request))
+    except login.TooManyAttempts as refusal:
+        raise _too_many_passwords(refusal)
+    except login.WrongPassword:
+        raise HTTPException(status_code=401, detail=_WRONG_PASSWORD_MESSAGE)
+
+
+def _start_session(request: Request, response: Response, keep: bool) -> None:
     is_https = (request.url.scheme == "https"
                 or request.headers.get("x-forwarded-proto") == "https")
     response.set_cookie(SESSION_COOKIE, _api_guard.issue_session(), httponly=True,
                         samesite="strict", secure=is_https,
-                        max_age=SESSION_LIFETIME_SECONDS, path="/")
+                        max_age=SESSION_LIFETIME_SECONDS if keep else None, path="/")
+
+
+@app.post(SESSION_PATH, status_code=204)
+async def create_session(req: SessionRequest, request: Request, response: Response):
+    """Exchange the password, or AMM_API_TOKEN where that is what the server asks for,
+    for an HttpOnly cookie, so page code never holds either."""
+    mode = _api_guard.sign_in_mode()
+    if mode is None:
+        return
+    if mode == SIGN_IN_WITH_PASSWORD:
+        await _check_password(req.password, request)
+    else:
+        await _check_token(req.token, request)
+    _start_session(request, response, req.keep)
+
+
+@app.post(PASSWORD_PATH, status_code=204)
+async def change_password(req: PasswordChangeRequest, request: Request, response: Response):
+    """Replace the password. Every session ends with the old one, so this browser
+    gets a new one and every other device signs in again."""
+    if not _api_guard.password_login:
+        raise HTTPException(status_code=_NO_PASSWORD_LOGIN_STATUS, detail=_NO_PASSWORD_LOGIN_MESSAGE)
+    try:
+        await asyncio.to_thread(_login.change_password, req.current, req.new, _client_address(request))
+    except login.TooManyAttempts as refusal:
+        raise _too_many_passwords(refusal)
+    except login.WrongPassword:
+        raise HTTPException(status_code=_WRONG_PASSWORD_STATUS, detail=_WRONG_PASSWORD_MESSAGE)
+    except login.WeakPassword as refusal:
+        raise HTTPException(status_code=_WEAK_PASSWORD_STATUS, detail={"missing": refusal.missing})
+    _start_session(request, response, keep=True)
 
 
 @app.delete(SESSION_PATH, status_code=204)
@@ -4821,6 +5431,9 @@ async def get_settings():
         "provider_concurrency": _provider_limits(),
         # F5 — opt-in, DEFAULT OFF: only an explicit stored True enables it.
         "contribute_fingerprints": _load_settings().get("contribute_fingerprints") is True,
+        # Opt-in, default off: ask the other provider about rows this one cannot resolve.
+        SECOND_SOURCE: _load_settings().get(SECOND_SOURCE) is True,
+        "second_source_counts": _second_source_counts(),
     }
 
 
@@ -4841,6 +5454,8 @@ class SaveSettingsRequest(BaseModel):
     # prefs loop would treat False as "keep", silently making the opt-in
     # impossible to turn OFF — handled separately in save_settings).
     contribute_fingerprints: Optional[bool] = None
+    # Opt-in second source for unresolved rows; tri-state on the wire like the above.
+    second_source: Optional[bool] = None
     # Explicit key removal (roadmap-2 F14). Blank still means "keep" — clearing
     # must be a deliberate, separate signal so an empty form can never wipe a
     # key by accident. Ignored for env-sourced keys (same precedence as writes).
@@ -4977,6 +5592,10 @@ async def save_settings(req: SaveSettingsRequest):
         settings["contribute_fingerprints"] = req.contribute_fingerprints
         dirty = True
 
+    if req.second_source is not None and settings.get(SECOND_SOURCE) != req.second_source:
+        settings[SECOND_SOURCE] = req.second_source
+        dirty = True
+
     # Same tri-state handling for the clear-metadata toggle.
     # An int, so it cannot ride the truthy prefs loop (0 is not a valid value
     # anyway — the clamp floors it at 1). Clamped rather than rejected: a client
@@ -5029,6 +5648,9 @@ async def save_settings(req: SaveSettingsRequest):
         "embed_concurrency_source": _embed_concurrency_source(),
         "provider_concurrency": _provider_limits(),
         "contribute_fingerprints": _load_settings().get("contribute_fingerprints") is True,
+        # Opt-in, default off: ask the other provider about rows this one cannot resolve.
+        SECOND_SOURCE: _load_settings().get(SECOND_SOURCE) is True,
+        "second_source_counts": _second_source_counts(),
     }
 
 
@@ -5679,6 +6301,38 @@ CURATED_TAGS = sorted([
 ])
 
 
+def _json_in_pieces(value, lock=None) -> str:
+    """``json.dumps(value, ensure_ascii=False)``, character for character, made
+    one top-level entry at a time.
+
+    The serializer does not let any other thread run while it works, the event
+    loop's included: one call over a 10,000-entry match cache stops every
+    request for about 200 ms even when it runs in a worker thread. Entry by
+    entry, the longest any thread waits is one entry.
+
+    `lock` guards a value other threads change. It is held to list the entries
+    and again for each one, never across them, so nothing waits for the whole
+    text either. The text holds every entry there was at the start, under the
+    name it had then, each as it is when its turn comes.
+    """
+    held = lock if lock is not None else nullcontext()
+
+    def dumped(item) -> str:
+        with held:
+            return json.dumps(item, ensure_ascii=False)
+
+    with held:
+        keyed = isinstance(value, dict) and all(isinstance(key, str) for key in value)
+        listed = isinstance(value, list)
+        pairs = list(value.items()) if keyed else []
+        items = list(value) if listed else []
+    if keyed:
+        return "{" + ", ".join([f"{dumped(key)}: {dumped(item)}" for key, item in pairs]) + "}"
+    if listed:
+        return "[" + ", ".join([dumped(item) for item in items]) + "]"
+    return dumped(value)
+
+
 class _JsonStore:
     """Thread-safe, in-memory-cached JSON file store with atomic writes.
 
@@ -5701,7 +6355,11 @@ class _JsonStore:
         self._path = path
         self._default_factory = default_factory   # callable -> fresh default
         self._private = private                    # owner-only file (A10)
-        self._lock = threading.RLock()
+        self._lock = threading.RLock()             # guards the value in memory
+        # One write of the file at a time. Taken before _lock, never while holding
+        # it, and _lock is let go between entries: a reader waits for one entry of
+        # a write, not for the write.
+        self._write_lock = threading.Lock()
         self._cache = None                         # lazy-loaded
         # Set by mutate(defer=True): the in-memory value has moved ahead of the
         # file and someone must call flush(). See mutate() for why that exists.
@@ -5769,37 +6427,49 @@ class _JsonStore:
         serialisation across a 200-file batch. Readers are unaffected either
         way: get()/get_key() serve the in-memory value, so a deferred change is
         visible immediately and only the on-disk copy lags.
+
+        ``fn`` must not save this store itself: the write would wait for a writer
+        that is waiting for the lock ``fn`` runs under.
         """
         with self._lock:
             self._ensure_loaded_locked()
-            changed = fn(self._cache)
-            if changed:
-                if defer:
-                    self._dirty = True
-                else:
-                    self._write_locked()
-            return bool(changed)
+            changed = bool(fn(self._cache))
+            self._dirty = self._dirty or changed
+        if changed and not defer:
+            self.flush()
+        return changed
 
     def flush(self) -> bool:
-        """Persist a deferred mutation. No-op (and cheap) when nothing is pending."""
-        with self._lock:
-            if not self._dirty:
-                return False
-            self._write_locked()
+        """Write the file if the value has moved ahead of it. No-op (and cheap)
+        when it has not: a write by any caller saves everything pending, so two
+        saves at once cost one write between them."""
+        with self._write_lock:
+            with self._lock:
+                if not self._dirty:
+                    return False
+                # Cleared before the entries are listed: a change made from here on
+                # sets it again, whether or not this write still catches it.
+                self._dirty = False
+            try:
+                self._write_file(_json_in_pieces(self._cache, self._lock))
+            except BaseException:
+                self._dirty = True
+                raise
             return True
 
     def _write_locked(self):
+        """The write made while loading, when no other thread can have the value yet."""
+        self._write_file(_json_in_pieces(self._cache))
+
+    def _write_file(self, text: str) -> None:
         if not self._writable:
             print(f"WARNING: {self._path.name} is not saved: it could not be read and no copy of it could be kept.")
             return
         self._path.parent.mkdir(parents=True, exist_ok=True)
         tmp = Path(str(self._path) + ".tmp")
-        self._write_temporary(tmp, json.dumps(self._cache, ensure_ascii=False))
+        self._write_temporary(tmp, text)
         flush_to_disk(tmp)
         os.replace(tmp, self._path)
-        # Whatever was pending is now on disk — an ordinary (non-deferred) write
-        # by any other caller therefore doubles as a flush.
-        self._dirty = False
 
     def _write_temporary(self, tmp: Path, text: str) -> None:
         if not self._private:
@@ -5816,6 +6486,14 @@ class _JsonStore:
 # file test guesses at a weak token, so it is owner-only.
 _SESSIONS_FILE = DATA_DIR / "sessions.json"
 _api_guard.sessions = _JsonStore(_SESSIONS_FILE, dict, private=True)
+
+# Every browser signs in with the app's own password. The desktop
+# app has its per-launch token instead, and a deployment that authenticates in front
+# of the app (a reverse proxy with its own login) can turn the password off.
+_PASSWORD_FILE = DATA_DIR / "password.json"
+_login = login.PasswordLogin(_PASSWORD_FILE)
+_api_guard.password_login = not _AMM_NATIVE and os.getenv("AMM_ALLOW_UNAUTHENTICATED", "0") != "1"
+_api_guard.password_stamp = _login.stamp
 
 # Copies of state files the app could not read, that the page has already reported (A11).
 _unreadable_seen_store = _JsonStore(DATA_DIR / "unreadable_seen.json", list)
@@ -6000,14 +6678,71 @@ if _MATCH_CACHE_MAX < 0:
     _MATCH_CACHE_MAX = 0   # 0 = unbounded
 
 
+# ── A second source for rows the chosen one could not resolve ───────────────
+# Off unless the user turns it on in Settings, and only when the other provider
+# is configured. The counts say whether it earns its extra requests: how many
+# files were asked about, how many it matched, and how many of those matches a
+# person went on to confirm.
+SECOND_SOURCE = "second_source"
+SECOND_SOURCE_ASKED = "asked"
+SECOND_SOURCE_MATCHED = "matched"
+SECOND_SOURCE_CONFIRMED = "confirmed"
+_SECOND_SOURCE_COUNTS = (SECOND_SOURCE_ASKED, SECOND_SOURCE_MATCHED, SECOND_SOURCE_CONFIRMED)
+_second_source_stats = _JsonStore(DATA_DIR / "second_source.json", dict)
+atexit.register(_second_source_stats.flush)
+
+
+def _second_source_counts() -> dict:
+    stored = _second_source_stats.get()
+    return {name: int(stored.get(name) or 0) for name in _SECOND_SOURCE_COUNTS}
+
+
+def _count_second_source(*names: str) -> None:
+    """Add one to each named count. Written with the match cache, not per file."""
+    def _apply(counts: dict) -> bool:
+        for name in names:
+            counts[name] = int(counts.get(name) or 0) + 1
+        return True
+
+    _second_source_stats.mutate(_apply, defer=True)
+
+
+def _count_confirmed_second_source(existing: Optional[dict], confirmed: dict) -> None:
+    """Count a confirmation of the very scene the second source suggested, once."""
+    if not existing or not existing.get(SECOND_SOURCE) or existing.get("user_confirmed"):
+        return
+    if not confirmed.get("user_confirmed"):
+        return
+    suggested = _scene_identity(existing.get("scene"), existing.get("source"))
+    if suggested == _scene_identity(confirmed.get("scene"), confirmed.get("source")):
+        _count_second_source(SECOND_SOURCE_CONFIRMED)
+
+
 def _scene_identity(scene: dict, source: str) -> dict:
     """Which scene a decision is about: its provider and that provider's id."""
     return {"source": str(source or ""), "scene_id": str((scene or {}).get("id") or "")}
 
 
+# Bump when the parser, the scorer or the ranking changes what would be suggested:
+# automatic entries made under other rules are then matched again. A person's
+# confirmation is never an automatic entry, so it is kept.
+MATCH_RULES_VERSION = 3
+_EVIDENCE_FIELDS = ("filename", "performers", "site", "release_date", "scene_title",
+                    "normalized_name", "clean_name", "duration_seconds", "search_text", "readings")
+
+
+def _match_evidence(file_data: dict) -> str:
+    """A digest of the file details a suggestion was ranked on, to tell when they change."""
+    details = [file_data.get(name) for name in _EVIDENCE_FIELDS]
+    details += [_recorded_scene_id(file_data, provider) for provider in _PROVIDERS]
+    return hashlib.sha256(json.dumps(details, default=str).encode()).hexdigest()
+
+
 def _make_cache_entry(scene: dict, source: str, confidence, match_method=None,
                       confirmed: bool = False, coverage=None,
-                      match_fields=None, alternatives=None, fingerprint=None) -> dict:
+                      match_fields=None, alternatives=None, fingerprint=None,
+                      review_reasons=None, ranking=None, evidence=None,
+                      second_source: bool = False) -> dict:
     entry = {
         "scene": scene,
         "source": source,
@@ -6023,6 +6758,13 @@ def _make_cache_entry(scene: dict, source: str, confidence, match_method=None,
         # What a fingerprint hit rested on (F15). Absent on older entries, which
         # then show no more provenance than they recorded.
         "fingerprint": fingerprint,
+        # Why a person should decide, and what the choice was ranked from.
+        "review_reasons": review_reasons or [],
+        "ranking": ranking,
+        "rules": MATCH_RULES_VERSION,
+        "evidence": evidence,
+        # Found by the second source, after the chosen one found nothing.
+        "second_source": second_source,
         "updated_at": _time.time(),
     }
     if confirmed:
@@ -6061,7 +6803,8 @@ def _match_cache_lookup(oshash: str, file_data: dict, source: str) -> Optional[d
 
     A user's decision is the answer whichever provider was asked. An automatic
     result answers only for the provider that produced it, so a cached TPDB guess
-    never stands in for a StashDB lookup.
+    never stands in for a StashDB lookup, and one ranked under older rules or
+    on other file details is not an answer at all: the file is matched again.
     """
     if not oshash:
         return None
@@ -6075,6 +6818,10 @@ def _match_cache_lookup(oshash: str, file_data: dict, source: str) -> Optional[d
     is_decision = confirmed or unverified
     if not is_decision and entry.get("source") != source:
         return None
+    ranked_as_now = (entry.get("rules") == MATCH_RULES_VERSION
+                     and entry.get("evidence") == _match_evidence(file_data))
+    if not is_decision and not ranked_as_now:
+        return None
     result = {
         "original": file_data,
         "match": entry["scene"],
@@ -6084,12 +6831,16 @@ def _match_cache_lookup(oshash: str, file_data: dict, source: str) -> Optional[d
         "cached": True,
         "match_source": entry.get("source"),
         "fingerprint": entry.get("fingerprint"),
+        "review_reasons": [] if confirmed else entry.get("review_reasons") or [],
+        "ranking": entry.get("ranking"),
         "user_confirmed": confirmed,
         "coverage": entry.get("coverage"),
         "match_fields": entry.get("match_fields", []),
     }
     if unverified:
         result["confirmation_unverified"] = True
+    if entry.get("second_source") and not is_decision:
+        result[SECOND_SOURCE] = {"asked": entry.get("source"), "found": True}
     return result
 
 
@@ -6102,6 +6853,7 @@ def _match_cache_flush(updates: dict) -> None:
     and the new scene is just this run's proposal. Called once per match run.
     """
     _field_store.flush()   # snapshots refreshed during this run (R05)
+    _second_source_stats.flush()
     if not updates:
         return
 
@@ -6110,6 +6862,7 @@ def _match_cache_flush(updates: dict) -> None:
             existing = cache.get(oshash)
             decided = existing and existing.get("user_confirmed")
             if entry.get("user_confirmed") or not decided:
+                _count_confirmed_second_source(existing, entry)
                 cache[oshash] = entry
                 continue
             same_scene = (_scene_identity(entry["scene"], entry["source"])
@@ -6134,8 +6887,10 @@ def _match_cache_confirm(oshash: str, scene: dict, source: str, confidence=100.0
 
     def _apply(cache: dict) -> bool:
         existing = cache.get(oshash) or {}
-        cache[oshash] = _make_cache_entry(scene, source, confidence, confirmed=True,
-                                          alternatives=existing.get("alternatives"))
+        confirmed = _make_cache_entry(scene, source, confidence, confirmed=True,
+                                      alternatives=existing.get("alternatives"))
+        _count_confirmed_second_source(existing, confirmed)
+        cache[oshash] = confirmed
         _bound_match_cache(cache)
         return True
 
@@ -6378,7 +7133,7 @@ def _maybe_submit_fingerprints(scene: dict, file_data: dict) -> int:
     except (TypeError, ValueError):
         return 0
     phash = file_data.get("phash")
-    if not (isinstance(phash, str) and re.fullmatch(r"[0-9a-f]{16}", phash)):
+    if not (isinstance(phash, str) and _PHASH_FORMAT.fullmatch(phash)):
         phash = None
     asyncio.create_task(stashdb.submit_fingerprint(
         scene_id, oshash=oshash, phash=phash, duration=duration))
@@ -6483,7 +7238,7 @@ async def confirm_match(req: ConfirmMatchRequest):
     if not str(req.scene.get("title") or "").strip():
         raise HTTPException(status_code=400, detail="Scene must have a title")
     source = str(req.scene.get("source") or "manual").strip() or "manual"
-    _match_cache_confirm(req.oshash, req.scene, source)
+    await asyncio.to_thread(_match_cache_confirm, req.oshash, req.scene, source)
     # F6: a user-picked scene is ground truth — seed its credit aliases too
     # (capped + validated inside; scene dicts here cross the API boundary).
     _seed_credit_aliases(req.scene)
@@ -7510,7 +8265,23 @@ async def _embed_for_mode(file_path: Path, metadata: dict, embed_mode: str,
     ``known_linked`` is for callers that just created a link: some network mounts
     report a link count of 1 for a hardlink. A linked file is not written to, and
     the result is ``(True, LINKED_FILE_NOTE)`` so the caller can show why.
+
+    Every check, probe, tool and write reaches the file through its folder, pinned,
+    so a folder swapped for a symlink meanwhile can't redirect the embed (S2).
     """
+    with ExitStack() as pins:
+        try:
+            reachable = pins.enter_context(pinned_entry(file_path, _is_allowed_path))
+        except OSError as refusal:
+            return False, str(refusal)
+        ok, message = await _embed_reachable(reachable, metadata, embed_mode, progress_cb, stage_cb,
+                                             known_linked)
+    # Tools and errors name the pinned path; the user knows the folder by its real one.
+    return ok, message.replace(f"{reachable.parent}{os.sep}", f"{file_path.parent}{os.sep}")
+
+
+async def _embed_reachable(file_path: Path, metadata: dict, embed_mode: str, progress_cb, stage_cb,
+                           known_linked: bool) -> tuple[bool, str]:
     is_linked = known_linked or await asyncio.to_thread(_has_shared_data, file_path)
     plan = plan_embed(
         file_path.suffix.lower(),
@@ -7754,6 +8525,9 @@ _BACKUP_KIND_MANUAL = "backup"
 _BACKUP_KIND_UPLOADED = "uploaded"
 _BACKUP_KIND_BEFORE_RESTORE = "before-restore"
 _BACKUP_UPLOAD_MAX_BYTES = 4 * 1024 ** 3
+_BACKUP_UPLOAD_PATH = "/api/backups/upload"
+# The upload is streamed to disk under the cap above, not under the guard's.
+_api_guard.self_limiting_paths = frozenset({_BACKUP_UPLOAD_PATH})
 _NATIVE_ROOT_DEPTH = 3          # "/", "home", "<user>": a native install groups paths by home folder
 BACKUP_BUSY_MESSAGE = "Files are being changed right now. Wait until that has finished, then try again."
 BACKUP_NOT_FOUND_MESSAGE = "No backup with that name."
@@ -8038,7 +8812,7 @@ async def download_backup(name: str):
     return FileResponse(str(_backup_file(name)), media_type="application/zip", filename=name)
 
 
-@app.post("/api/backups/upload")
+@app.post(_BACKUP_UPLOAD_PATH)
 async def upload_backup(request: Request):
     """Store an uploaded archive beside the others, once it reads as a backup."""
     destination = _new_backup_path(_BACKUP_KIND_UPLOADED)
@@ -8364,7 +9138,7 @@ async def _save_manual_claimed(req: ManualMetadataRequest, operation_id: str, it
         }
         # Hash computed once above (F6) — the same value the background embed
         # job receives, so its rekey provably targets this entry.
-        _match_cache_confirm(pre_oshash, confirmed_scene, metadata["source"])
+        await asyncio.to_thread(_match_cache_confirm, pre_oshash, confirmed_scene, metadata["source"])
         # Catalog (R1): "organised" is the NFO-on-disk signal, so only mark it when
         # a sidecar was written. The match-cache confirm above (oshash-keyed) is
         # kept for every mode — it's match memory, independent of the NFO.
@@ -8456,15 +9230,24 @@ async def get_version(refresh: int = Query(0, ge=0, le=1)):
 
 # ─── Health Check ──────────────────────────────────────────────────────
 
+_HEALTHY = "healthy"
+
+
 @app.get("/api/health")
-async def health_check():
+async def health_check(request: Request):
     """
     Health check endpoint. ``tools`` (F2) reports whether each external A/V
     tool actually resolves (env override or PATH) — the capability "doctor"
     behind the Settings system-check line.
+
+    The route is open so that a container health check needs no credential. A
+    caller who is not signed in learns only that the server is up: the version
+    and what is configured would tell a stranger what to try.
     """
+    if not _api_guard.is_signed_in(request.headers):
+        return {"status": _HEALTHY}
     return {
-        "status": "healthy",
+        "status": _HEALTHY,
         "version": APP_VERSION,
         "tpdb_configured": tpdb is not None,
         "stashdb_configured": stashdb is not None,

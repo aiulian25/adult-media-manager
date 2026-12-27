@@ -3,15 +3,23 @@
    and order — is saved to the server while it changes, so a refresh or restart
    loses nothing. A new scan starts a new workspace; "Continue review" opens one.
 
-   Saving compares the whole review with what was last saved every few seconds
+   Every few seconds the whole review is compared with what was last saved,
    rather than hooking every action that can change it: one check covers all of
-   them, including ones added later. Nothing is saved while a scan or match is
-   still adding results.
+   them, including ones added later. The comparison serializes the review, so it
+   runs only when something was touched since the last one (reviewEdits, core.js):
+   an open review nobody is working on costs nothing. It also waits for a pause
+   in the editing, so a run of quick changes is saved once. Nothing is saved
+   while a scan or match is still adding results.
 
    Each save names the revision it was based on. If another tab saved first the
    server refuses, and this tab stops saving and asks which version to keep. */
 
 const REVIEW_AUTOSAVE_MS = 3000;
+// A change is saved once editing has paused this long, so a run of quick
+// decisions costs one save, not one every few seconds...
+const REVIEW_QUIET_MS = 1500;
+// ...and at the latest this long after the first change not yet saved.
+const REVIEW_MAX_WAIT_MS = 15000;
 const REVIEW_API = '/api/review-sessions';
 const REVIEW_CONFLICT_CODE = 'revision_conflict';
 const REVIEW_HTTP_CONFLICT = 409;
@@ -19,12 +27,14 @@ const REVIEW_HTTP_NOT_FOUND = 404;
 const REVIEW_STALE_TOAST_MS = 12000;
 // Values the page derives while showing a review. Saving them would make merely
 // viewing a review count as a change, and two tabs showing it would conflict.
-const REVIEW_DERIVED_KEYS = new Set(['_preview_name', '_preview_same', '_flash_performer']);
+const REVIEW_DERIVED_KEYS = new Set(['_preview_name', '_preview_same', '_preview_key', '_flash_performer']);
 
 let _review = null;          // { id, name, revision } of the workspace this page saves to
 let _reviewSavedJson = '';   // the review as last saved, so unchanged reviews are not re-sent
 let _reviewConflict = false; // another tab saved first; saving waits for the user's choice
 let _reviewSaving = false;
+let _reviewComparedEdits = -1;   // reviewEdits when the review was last found saved
+let _reviewUnsavedSince = 0;     // when the autosave first saw a change it has not saved yet
 
 function _reviewState() {
     return {
@@ -71,17 +81,47 @@ function _reviewDetach() {
     _reviewRenderStatus();
 }
 
+/** Whether changes are still coming in: the last one is recent, and the first one
+ *  not yet saved has not waited too long. */
+function _reviewStillEditing() {
+    const now = Date.now();
+    if (!_reviewUnsavedSince) _reviewUnsavedSince = now;
+    const paused = now - reviewEditedAt >= REVIEW_QUIET_MS;
+    const waitedTooLong = now - _reviewUnsavedSince >= REVIEW_MAX_WAIT_MS;
+    return !paused && !waitedTooLong;
+}
+
+/** The review as it stood at `edits` is what is saved; nothing is waiting. */
+function _reviewSettled(edits) {
+    _reviewComparedEdits = edits;
+    _reviewUnsavedSince = 0;
+}
+
 async function _reviewAutosave() {
+    // A scan or match adds results without anyone touching the page: what it
+    // left is compared once it has finished.
+    if (_reviewBusy()) markReviewChanged();
     if (_reviewSaving || _reviewConflict || _reviewBusy()) return;
+    // Read before serializing: a change made while the save is under way leaves
+    // the count ahead, so the next tick compares again and saves it.
+    const edits = reviewEdits;
+    if (edits === _reviewComparedEdits) return;
+    if (_reviewStillEditing()) return;
     const state = _reviewState();
     const empty = state.scanned_files.length === 0 && state.matched_results.length === 0;
     if (empty && !_review) return;
     const json = _reviewJson(state);
-    if (json === _reviewSavedJson) return;
+    if (json === _reviewSavedJson) {
+        _reviewSettled(edits);
+        return;
+    }
     _reviewSaving = true;
     try {
         if (_review) await _reviewSaveRevision(json);
         else await _reviewCreate(state, json);
+        // Only what was really saved counts as compared: a refused or failed
+        // save is tried again.
+        if (json === _reviewSavedJson) _reviewSettled(edits);
     } catch (error) {
         _reviewRenderStatus(t('review.save_failed', { message: error.message }));
     } finally {

@@ -34,6 +34,31 @@ def compose_environment() -> dict[str, str]:
     return dict(entry.split("=", 1) for entry in entries)
 
 
+def compose_service() -> dict:
+    return next(iter(yaml.safe_load((REPOSITORY / "docker-compose.yml").read_text())["services"].values()))
+
+
+# What the container's root start needs and nothing more (tests/docker/test_identity.sh
+# starts the image with exactly these).
+STARTUP_CAPABILITIES = ["CHOWN", "DAC_READ_SEARCH", "SETGID", "SETUID"]
+
+
+class HardeningTest(unittest.TestCase):
+    def test_the_shipped_compose_file_drops_every_capability_it_does_not_need(self):
+        service = compose_service()
+        self.assertEqual(service.get("cap_drop"), ["ALL"])
+        self.assertEqual(service.get("cap_add"), STARTUP_CAPABILITIES)
+        self.assertEqual(service.get("security_opt"), ["no-new-privileges:true"])
+        self.assertNotIn("privileged", service)
+
+    def test_the_guide_and_the_container_test_name_the_same_capabilities(self):
+        guide = (REPOSITORY / "DEPLOYMENT.md").read_text(encoding="utf-8")
+        listed = "cap_add:\n" + "".join(f"  - {name}\n" for name in STARTUP_CAPABILITIES)
+        self.assertIn(listed, guide)
+        container_test = (REPOSITORY / "tests" / "docker" / "test_identity.sh").read_text(encoding="utf-8")
+        self.assertIn(" ".join(f"--cap-add {name}" for name in STARTUP_CAPABILITIES), container_test)
+
+
 class ContractTest(unittest.TestCase):
     def test_every_setting_the_backend_reads_is_listed(self):
         unlisted = names_read_by_the_backend() - set(BY_NAME) - LAUNCHER_INTERNAL

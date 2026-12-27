@@ -46,11 +46,13 @@ function page(confirm = { ok: true }) {
     const pending = [];
     const toasts = [];
     const sandbox = {
-        matchedResults: [], displayMatches() {}, t: key => key, showToast: title => toasts.push(title),
+        matchedResults: [], selectedMatchIndices: new Set(), displayMatches() {}, _redrawCard() {}, t: key => key,
+        showToast: title => toasts.push(title),
         arrayMove: (a, f, t) => { const c = [...a]; c.splice(t, 0, c.splice(f, 1)[0]); return c; },
         template: { value: '{performers}' }, flatRename: { checked: false },
         previewFileData: o => o, _performerLimit: () => null,
-        _paintOutputName() {}, _refreshOrderNote() {}, _namePreviewGeneration: 0,
+        _paintOutputName() {}, _refreshOrderNote() {}, _namePreviewGeneration: 0, NAME_PREVIEW_BATCH: 500,
+        resultsContainer: { querySelectorAll: () => [] },
         setTimeout: () => 0, clearTimeout() {},
         fetch: (url, options) => {
             if (url === '/api/confirm-match') {
@@ -62,7 +64,8 @@ function page(confirm = { ok: true }) {
     vm.createContext(sandbox);
     const seed = extract('_seedSuggestedOrder') || SEED_FALLBACK;
     vm.runInContext([seed, '_candidateAsSuggested', '_resetCandidateState', '_withLockedFields', 'useAlternative', '_confirmOnServer',
-                     '_movePerformerTo', '_resetPerformerOrder', '_fetchNamePreviews']
+                     '_movePerformerTo', '_resetPerformerOrder', '_namePreviewKey', '_rowsWithoutName',
+                     '_namePreviewBatch', '_fetchNamePreviews']
         .map(name => (name.startsWith('function') ? name : extract(name))).join('\n\n'), sandbox);
     const seedRow = () => vm.runInContext('_seedSuggestedOrder(matchedResults[0])', sandbox);
     return { sandbox, pending, toasts, seedRow, row: () => sandbox.matchedResults[0] };

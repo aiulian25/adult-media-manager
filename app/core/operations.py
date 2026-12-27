@@ -20,6 +20,8 @@ from collections import deque
 from pathlib import Path
 from typing import Iterable, Optional
 
+from app.core.file_commit import inherited_descriptors
+
 _SCHEMA_VERSION = 1
 
 STATUS_RUNNING = "running"
@@ -457,6 +459,8 @@ class ChildProcesses:
     async def spawn(self, *command, **options) -> asyncio.subprocess.Process:
         if self._stopping:
             raise RuntimeError("the application is shutting down")
+        # A tool given a pinned path needs that descriptor to reach it (S2).
+        options.setdefault("pass_fds", inherited_descriptors(command))
         process = await asyncio.create_subprocess_exec(*command, **options)
         self._processes = {known for known in self._processes if known.returncode is None}
         self._processes.add(process)

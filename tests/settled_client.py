@@ -25,8 +25,18 @@ async def _background_work_finished() -> None:
         await asyncio.sleep(0)
 
 
+# Tests reach the API without signing in, whichever module imported the app first
+# and with whatever environment. The sign-in tests turn the password back on.
+main._api_guard.password_login = False
+
+LOCAL_BASE_URL = "http://127.0.0.1"
+LOCAL_CLIENT = ("127.0.0.1", 50000)
+
+
 class SettledClient(TestClient):
     def __init__(self, *arguments, **options):
+        options.setdefault("base_url", LOCAL_BASE_URL)
+        options.setdefault("client", LOCAL_CLIENT)
         super().__init__(*arguments, **options)
         self.portal = _portal
 

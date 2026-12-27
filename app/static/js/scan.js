@@ -389,6 +389,7 @@ function _subtitleHasSiblingVideo(sub, videoStemsByDir) {
 }
 
 function displayScannedFiles() {
+    markReviewChanged();
     // Map of directory → set of video stems, so subtitle companions can be hidden
     // when their video is in the same scan (only subtitles are scanned as
     // companions; NFO/artwork are not media and never appear here).

@@ -16,13 +16,18 @@ The watcher only reads the library; it never writes the catalog.
 
 Polling, not filesystem events: it works the same on local disks, NFS and SMB,
 needs no extra dependency, and its cost is one directory walk per folder per
-interval, capped at `max_files` files.
+interval, looking at no more than `max_files` files. A subfolder nothing has
+happened in is not looked at file by file again (see `FolderMemory`). A folder
+with more files to look at than the cap is looked at a slice at a time: each
+poll carries on where the last one stopped and starts over at the end, so the
+files past the cap are seen too, a few polls later.
 """
 
 import os
 import sqlite3
 import stat
 import threading
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -33,11 +38,18 @@ STATUS_PAUSED = "paused"
 STATUS_UNAVAILABLE = "unavailable"
 STATUS_TRUNCATED = "truncated"   # more files than one poll looks at
 _SCHEMA_VERSION = 1
+# Every this many polls a folder is looked at file by file, whatever is remembered
+# of it: ten minutes at the app's 30-second interval.
+RECONCILE_EVERY_POLLS = 20
 
 
 class WatchStore:
     def __init__(self, db_path: Path):
         self._lock = threading.Lock()
+        # Where the next walk of a folder too big for one poll carries on. Kept in
+        # memory only: after a restart the walk simply starts at the top again.
+        self._resume_after: dict[str, int] = {}
+        self._memories: dict[str, FolderMemory] = {}
         self._conn = sqlite3.connect(str(db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         with self._lock, self._conn:
@@ -75,6 +87,7 @@ class WatchStore:
     def remove_root(self, path: str) -> bool:
         """Stop watching; the folder's inbox rows go with it, its files are untouched."""
         with self._lock, self._conn:
+            self._memories.pop(path, None)
             self._conn.execute("DELETE FROM files WHERE root=?", (path,))
             return self._conn.execute("DELETE FROM roots WHERE path=?", (path,)).rowcount > 0
 
@@ -92,6 +105,24 @@ class WatchStore:
                 "GROUP BY root").fetchall())
         return [{"path": r["path"], "device": r["device"], "paused": bool(r["paused"]), "status": r["status"],
                  "checked_at": r["checked_at"], "inbox": pending.get(r["path"], 0)} for r in rows]
+
+    def resume_after(self, root: str) -> int:
+        """How many of the folder's media files the walks so far have got through."""
+        return self._resume_after.get(root, 0)
+
+    def set_resume_after(self, root: str, files: int) -> None:
+        self._resume_after[root] = files
+
+    def memory(self, root: str) -> "FolderMemory":
+        """What is remembered of the folder's subfolders. In memory only, like the
+        resume point: after a restart every file is looked at again."""
+        return self._memories.setdefault(root, FolderMemory())
+
+    def awaiting_review(self, root: str) -> frozenset[str]:
+        """The folder's files that are arriving or sitting in the inbox."""
+        with self._lock:
+            return frozenset(row["path"] for row in self._conn.execute(
+                "SELECT path FROM files WHERE root=? AND reviewed_at IS NULL", (root,)).fetchall())
 
     def set_status(self, path: str, status: str, now: float) -> None:
         with self._lock, self._conn:
@@ -158,25 +189,116 @@ class WatchStore:
             self._conn.close()
 
 
-def walk_media(root: Path, is_media: Callable[[Path], bool], max_files: int) -> tuple[dict[str, dict], bool]:
-    """Every visible media file under `root` with its version, and whether the cap cut the walk short."""
+@dataclass
+class _Listing:
+    signature: tuple[int, int]     # the subfolder's own modification and change times
+    names: list[str]               # its media files, in name order
+    files: dict[str, dict]         # each one's version at the last look
+    since: float                   # when a look first found exactly this
+
+
+class FolderMemory:
+    """What the last looks at a watched folder's subfolders found, so that one
+    nothing has happened in is not looked at file by file again.
+
+    A subfolder is left alone once its own times, its file names and every file's
+    version have held still for as long as a file must to be admitted. Adding,
+    removing, renaming or replacing a file changes the subfolder's own times. A
+    file rewritten in place does not, and a network share may report stale times:
+    both are caught by the full look every `RECONCILE_EVERY_POLLS` polls. Files
+    still waiting for review are looked at on every poll regardless.
+    """
+
+    def __init__(self):
+        self._listings: dict[str, _Listing] = {}
+        self._polls = 0
+
+    def begin_poll(self) -> bool:
+        """Count a poll; whether this one looks at every file whatever is remembered."""
+        self._polls += 1
+        return self._polls % RECONCILE_EVERY_POLLS == 0
+
+    def settled_files(self, directory: str, signature: tuple[int, int], names: list[str],
+                      now: float, settle_seconds: float) -> Optional[dict[str, dict]]:
+        listing = self._listings.get(directory)
+        if listing is None or (listing.signature, listing.names) != (signature, names):
+            return None
+        return listing.files if now - listing.since >= settle_seconds else None
+
+    def remember(self, directory: str, signature: tuple[int, int], names: list[str],
+                 files: dict[str, dict], now: float) -> None:
+        before = self._listings.get(directory)
+        unchanged = before is not None and (before.signature, before.names, before.files) == (signature, names, files)
+        self._listings[directory] = _Listing(signature, names, files, before.since if unchanged else now)
+
+
+def _folder_signature(directory: str) -> Optional[tuple[int, int]]:
+    try:
+        status = os.stat(directory)
+    except OSError:
+        return None
+    return status.st_mtime_ns, status.st_ctime_ns
+
+
+def _file_version(path: Path) -> Optional[dict]:
+    try:
+        status = path.stat()
+    except OSError:
+        return None
+    return file_generation(status) if stat.S_ISREG(status.st_mode) else None
+
+
+def walk_media(root: Path, is_media: Callable[[Path], bool], max_files: int, resume_after: int = 0, *,
+               memory: Optional[FolderMemory] = None, now: float = 0.0, settle_seconds: float = 0.0,
+               reconcile: bool = False, always_look: frozenset[str] = frozenset()
+               ) -> tuple[dict[str, dict], bool, int]:
+    """The visible media files under `root`, each with its version, looking at no
+    more than `max_files` of them.
+
+    The walk is in name order, so it is the same walk every time, and it passes
+    over the first `resume_after` media files without looking at them. Returns
+    the files, whether this walk covered the whole folder, and where the next
+    one should carry on: past the last file looked at, or 0 once the end is
+    reached. A file added or removed between two walks shifts that point by one;
+    whatever it shifts out of this round is seen in the next.
+
+    With a `memory`, the files of a subfolder that has settled are taken from it
+    and do not count against `max_files`, except those in `always_look`;
+    `reconcile` looks at every file anyway.
+    """
     found: dict[str, dict] = {}
+    passed = 0
+    looked_at = 0
     for directory, subdirectories, names in os.walk(root):
-        subdirectories[:] = [name for name in subdirectories if not name.startswith(".")]
-        for name in names:
-            path = Path(directory) / name
-            if name.startswith(".") or not is_media(path):
+        subdirectories[:] = sorted(name for name in subdirectories if not name.startswith("."))
+        media = [name for name in sorted(names)
+                 if not name.startswith(".") and is_media(Path(directory) / name)]
+        signature = _folder_signature(directory) if memory is not None else None
+        remembered = None
+        if signature is not None and not reconcile:
+            remembered = memory.settled_files(directory, signature, media, now, settle_seconds)
+        versions: dict[str, dict] = {} if remembered is None else remembered
+        # ponytail: a subfolder is remembered only when one walk looks at all of it, so a
+        # single flat folder above max_files is still looked at slice by slice every round.
+        whole = passed >= resume_after
+        for name in media:
+            path = str(Path(directory) / name)
+            passed += 1
+            if passed <= resume_after:
                 continue
-            try:
-                status = path.stat()
-            except OSError:
+            if remembered is not None and path not in always_look:
+                found.update({path: remembered[path]} if path in remembered else {})
                 continue
-            if not stat.S_ISREG(status.st_mode):
-                continue
-            found[str(path)] = file_generation(status)
-            if len(found) >= max_files:
-                return found, True
-    return found, False
+            version = _file_version(Path(path))
+            looked_at += 1
+            versions.pop(path, None)
+            if version is not None:
+                found[path] = versions[path] = version
+            if looked_at >= max_files:
+                return found, False, passed
+        if signature is not None and remembered is None and whole:
+            memory.remember(directory, signature, media, versions, now)
+    return found, resume_after == 0, 0
 
 
 def root_device(root: Path) -> Optional[int]:
@@ -196,10 +318,15 @@ def poll_root(store: WatchStore, root: dict, *, is_media: Callable[[Path], bool]
     if root_device(path) != root["device"]:
         store.set_status(root["path"], STATUS_UNAVAILABLE, now)
         return STATUS_UNAVAILABLE
-    seen, truncated = walk_media(path, is_media, max_files)
+    memory = store.memory(root["path"])
+    seen, complete, carry_on_after = walk_media(
+        path, is_media, max_files, store.resume_after(root["path"]),
+        memory=memory, now=now, settle_seconds=stable_seconds, reconcile=memory.begin_poll(),
+        always_look=store.awaiting_review(root["path"]))
+    store.set_resume_after(root["path"], carry_on_after)
     done = organized(list(seen))
     store.observe(root["path"], {p: v for p, v in seen.items() if p not in done}, now, stable_seconds,
-                  complete=not truncated)
-    status = STATUS_TRUNCATED if truncated else STATUS_WATCHING
+                  complete=complete)
+    status = STATUS_WATCHING if complete else STATUS_TRUNCATED
     store.set_status(root["path"], status, now)
     return status
